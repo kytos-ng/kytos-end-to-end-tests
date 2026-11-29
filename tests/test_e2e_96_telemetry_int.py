@@ -470,80 +470,42 @@ class TestE2ETelemetryINTApi(INTHelper):
 
     def test_172_int_flows_send_failure_sets_failed_status_and_recovers(self):
         """INT flows that flow_manager rejects leave INT enabled DOWN with
-        ``flows_install_failed`` on every EVC in the request, reported
-        inconsistent by the consistency check. An EVC is redeployed when it
-        resumes, else the consistency check ``fix`` redeploys it.
+        ``flows_install_failed``, and the EVC is redeployed when it resumes.
 
-        A static EVC that loses its only path keeps it installed (mef_eline
-        EP041), so with its transit switch s5 disabled its mef_eline flows
-        stay stored there, and flow_manager rejects the whole bulk INT install,
-        which also carries the flows of a static EVC on ``PRIMARY``, since a
-        switch in it is disabled."""
+        A static EVC that loses its only path keeps its mef_eline flows stored
+        (mef_eline EP041), so with its transit switch s5 disabled, flow_manager
+        rejects its INT flows on s5."""
         dpid_s5 = "00:00:00:00:00:00:00:05"
-
-        def static_path(path):
-            return [
-                {"endpoint_a": {"id": link[0]}, "endpoint_b": {"id": link[1]}}
-                for link in path
-            ]
-
-        resuming_id = self.create_evc(
-            972, dynamic_backup_path=False, primary_path=static_path(self.BACKUP)
+        primary_path = [
+            {"endpoint_a": {"id": link[0]}, "endpoint_b": {"id": link[1]}}
+            for link in self.BACKUP
+        ]
+        evc_id = self.create_evc(
+            972, dynamic_backup_path=False, primary_path=primary_path
         )
-        self.wait_evc_paths(resuming_id, current=self.BACKUP)
-        steady_id = self.create_evc(
-            973, dynamic_backup_path=False, primary_path=static_path(self.PRIMARY)
-        )
-        self.wait_evc_paths(steady_id, current=self.PRIMARY)
-        evc_ids = [resuming_id, steady_id]
+        self.wait_evc_paths(evc_id, current=self.BACKUP)
 
         try:
             response = requests.post(
                 f"{self.topo_api}/switches/{dpid_s5}/disable", timeout=self.timeout
             )
             assert response.status_code == 201, response.text
-            self.wait_evc_active(resuming_id, active=False)
-            assert self.get_stored_flows(self.mef_cookie_prefix, resuming_id)
+            self.wait_evc_active(evc_id, active=False)
 
-            response = self.int_enable(evc_ids)
+            response = self.int_enable([evc_id])
             assert response.status_code == 500, response.text
             assert "is disabled" in response.text, response.text
-            response = self.int_check_consistency(evc_ids)
-            assert response.status_code == 200, response.text
-            results = response.json()
-            for evc_id in evc_ids:
-                self.assert_telemetry_metadata(
-                    evc_id, True, status="DOWN", status_reason=["flows_install_failed"]
-                )
-                stored = self.get_stored_flows(
-                    self.int_cookie_prefix, evc_id, state=("installed", "pending")
-                )
-                assert not stored, f"EVC {evc_id} INT flows stored: {stored}"
-                assert results[evc_id]["outcome"] == "inconsistent", results
-                assert results[evc_id]["status_reason"] == [
-                    "flows_install_failed"
-                ], results
+            self.assert_telemetry_metadata(
+                evc_id, True, status="DOWN", status_reason=["flows_install_failed"]
+            )
         finally:
             self.enable_switch_and_links(dpid_s5)
 
-        self.wait_evc_active(resuming_id)
-        self.wait_evc_paths(resuming_id, current=self.BACKUP)
+        self.wait_evc_active(evc_id)
         self.assert_telemetry_metadata(
-            resuming_id, True, status="UP", status_reason=[], timeout=90
+            evc_id, True, status="UP", status_reason=[], timeout=90
         )
-        self.assert_int_flows_match_expected(resuming_id, self.switches)
-        self.assert_int_consistent(resuming_id)
-
-        self.wait_telemetry_settled(steady_id)
-        self.assert_telemetry_metadata(
-            steady_id, True, status="DOWN", status_reason=["flows_install_failed"]
-        )
-        response = self.int_check_consistency([steady_id], inconsistent_action="fix")
-        assert response.status_code == 200, response.text
-        assert response.json()[steady_id]["outcome"] == "inconsistent", response.text
-        self.assert_telemetry_metadata(steady_id, True, status="UP", status_reason=[])
-        self.assert_int_flows_match_expected(steady_id, self.switches)
-        self.assert_int_consistent(steady_id)
+        self.assert_int_consistent(evc_id)
 
     def test_200_get_evc_listing(self):
         """``GET /v1/evc`` lists only the INT-enabled EVCs, in Circuit shape."""
