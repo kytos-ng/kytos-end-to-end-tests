@@ -156,10 +156,7 @@ class TestE2ETelemetryINTMefEline(INTHelper):
             self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=self.BACKUP)
         response = self.int_enable([evc_id])
         assert response.status_code == 201, response.text
-        # status UP is written before the flow mods land
-        self.assert_telemetry_metadata(
-            evc_id, True, status="UP", status_reason=[], timeout=90
-        )
+        self.wait_int_enabled_up(evc_id)
         self.assert_int_flows_match_expected(evc_id, self.switches)
         return evc_id
 
@@ -174,9 +171,7 @@ class TestE2ETelemetryINTMefEline(INTHelper):
         evc_id = self.create_int_requested_evc(600)
         self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=self.BACKUP)
 
-        self.assert_telemetry_metadata(
-            evc_id, True, status="UP", status_reason=[], prior={}
-        )
+        self.wait_int_enabled_up(evc_id, prior={})
         assert "telemetry_request" in self.get_evc(evc_id)["metadata"]
         if not self.lost_write_recorded():
             # both read the metadata the lost write would have set
@@ -210,9 +205,7 @@ class TestE2ETelemetryINTMefEline(INTHelper):
         )
         self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
 
-        self.assert_telemetry_metadata(
-            evc_id, True, status="UP", status_reason=[], prior={}
-        )
+        self.wait_int_enabled_up(evc_id, prior={})
         if not self.lost_write_recorded():
             self.assert_proxy_port_enabled(evc_id, None)
         self.assert_evc_flow_counts(self.switches, evc_id, self.STATIC_DUAL_FLOWS)
@@ -237,9 +230,7 @@ class TestE2ETelemetryINTMefEline(INTHelper):
             610, extra_metadata={"proxy_port_enabled": False}
         )
 
-        self.assert_telemetry_metadata(
-            evc_id, True, status="UP", status_reason=[], prior={}
-        )
+        self.wait_int_enabled_up(evc_id, prior={})
         if not self.lost_write_recorded():
             self.assert_proxy_port_enabled(evc_id, False)
         self.assert_evc_flow_counts(self.switches, evc_id, self.DYNAMIC_EVPL_FLOWS)
@@ -296,9 +287,7 @@ class TestE2ETelemetryINTMefEline(INTHelper):
         response = self.mef_redeploy_evc(evc_id)
         assert response.status_code == 202, response.text
 
-        self.assert_telemetry_metadata(
-            evc_id, True, status="UP", status_reason=[], timeout=90, prior={}
-        )
+        self.wait_int_enabled_up(evc_id, prior={})
         self.assert_evc_flow_counts(self.switches, evc_id, self.DYNAMIC_EVPL_FLOWS)
         self.assert_int_flows_match_expected(evc_id, self.switches)
         self.assert_int_flow_actions(
