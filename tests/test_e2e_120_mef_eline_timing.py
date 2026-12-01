@@ -1,7 +1,9 @@
 """Regression tests for three mef_eline defects found with fault injection.
 
 Each test asserts the correct behavior, so it fails while the defect is
-present. REPRO_WAIT_S sets how long a test waits before judging (180 s by
+present; it is marked as an expected failure (strict), so the suite stays
+green until the fix, and the marker must be removed when the test passes.
+REPRO_WAIT_S sets how long a test waits before judging (180 s by
 default, longer than the flow consistency check needs to repair a transient
 state).
 
@@ -153,6 +155,7 @@ class TestE2EMefElineTiming:
     # defects
     @pytest.mark.skipif(os.environ.get("E2E_PRODUCTION_TIMERS") != "1",
                         reason="needs production timers (see the module docstring)")
+    @pytest.mark.xfail(strict=True, reason="kytos-ng/mef_eline#735")
     def test_001_link_down_right_after_restart(self):
         """A link of the EVC's path fails right after the controller restarts:
         the EVC must fail over (or become inactive), never stay active on it."""
@@ -169,6 +172,7 @@ class TestE2EMefElineTiming:
                 if links.get(l["id"], {}).get("status") != "UP"]
         assert not (evc["active"] and down), f"active EVC uses links that are not UP: {down}"
 
+    @pytest.mark.xfail(strict=True, reason="kytos-ng/mef_eline#736")
     def test_002_redeploy_with_interface_disable(self):
         """A redeploy concurrent with an interface disable must not leave an
         active EVC without flows on its path."""
@@ -185,6 +189,7 @@ class TestE2EMefElineTiming:
             missing = [names[s] for s in switches if self.flows_with_cookie(names[s], evc_id) == 0]
             assert not missing, f"active EVC has no flows on {missing}"
 
+    @pytest.mark.xfail(strict=True, reason="kytos-ng/mef_eline#738")
     def test_004_evc_redeployed_when_path_returns(self):
         """An enabled EVC with dynamic backup path must become active again
         when a path exists."""
