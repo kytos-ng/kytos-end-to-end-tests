@@ -245,6 +245,26 @@ class Looped(Topo):
         self.addLink(s1, s1, port1=4, port2=5)
         self.addLink(s1, s2, port1=3, port2=1)
 
+class LinearCustomDpidTopo(Topo):
+    """Linear topology with three switches whose DPIDs have non-zero
+    middle bytes, so their colors don't share the 'ee:ee:ee:ee:ee:' prefix
+    (e.g. 00:00:00:00:00:40:00:03 -> ee:ee:ee:40:ee:03).
+    It reproduces kytos-ng/sdntrace#125."""
+
+    def build(self):
+        s1 = self.addSwitch('s1', dpid='0000000000000001')
+        s2 = self.addSwitch('s2', dpid='0000000000160002')
+        s3 = self.addSwitch('s3', dpid='0000000000400003')
+        h1 = self.addHost('h1', ip='0.0.0.0')
+        h2 = self.addHost('h2', ip='0.0.0.0')
+        h3 = self.addHost('h3', ip='0.0.0.0')
+        self.addLink(s1, h1, port1=1)
+        self.addLink(s2, h2, port1=1)
+        self.addLink(s3, h3, port1=1)
+        self.addLink(s1, s2, port1=2, port2=2)
+        self.addLink(s2, s3, port1=3, port2=2)
+
+
 class MultiConnectedTopo(Topo):
     """Multiply connected network topology six
     and one host connected to each switch """
@@ -293,6 +313,7 @@ topos = {
     'linear10': (lambda: LinearTopo(10)),
     'multi': (lambda: MultiConnectedTopo()),
     'looped': (lambda: Looped()),
+    'linear_custom_dpid': (lambda: LinearCustomDpidTopo()),
 }
 
 
