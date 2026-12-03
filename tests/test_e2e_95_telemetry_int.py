@@ -113,7 +113,6 @@ class TestE2ETelemtryINT(INTHelper):
         # the link state to up (for all links)
         self.net.config_all_links_up()
         self.net.restart_kytos_clean()
-        time.sleep(5)
         self.wait_nni_links_up(self.net)
 
     def teardown_method(self, method):  # pylint: disable=unused-argument
@@ -336,8 +335,14 @@ class TestE2ETelemtryINT(INTHelper):
         duplicate still shows up as more packets than were sent.
         """
         hosts = (host_a, host_z)
+        deadline = time.monotonic() + timeout
         for src, dst in (hosts, hosts[::-1]):
-            result = src.cmd(f"ping -c1 -W2 {dst.test_ip}")
+            # Retry window for ping based on timeout
+            while True:
+                result = src.cmd(f"ping -c1 -W2 {dst.test_ip}")
+                if ", 0% packet loss," in result or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.5)
             assert ", 0% packet loss," in result, result
         h2 = self.net.net.get("h2")
         h2.cmd(f"truncate -s0 {self.INT_COLLECTOR_LOG}")

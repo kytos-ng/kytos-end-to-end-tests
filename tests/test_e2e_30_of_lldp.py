@@ -222,7 +222,8 @@ class TestE2EOfLLDP:
     def test_030_change_polling_interval(self):
         """ Test if changing the polling interval works works properly. """
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         default_polling_time = 3
         api_url = KYTOS_API + '/of_lldp/v1/polling_time'
@@ -269,7 +270,8 @@ class TestE2EOfLLDP:
         """New interface hot-added to ring topology must be picked up by of_lldp
         within 5s, with VLAN 3799 absent from available_tags (reserved by of_lldp)."""
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         new_intf_s1 = "00:00:00:00:00:00:00:01:5"
         new_intf_s2 = "00:00:00:00:00:00:00:02:4"

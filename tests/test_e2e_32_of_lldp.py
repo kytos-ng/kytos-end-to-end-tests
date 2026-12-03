@@ -14,7 +14,6 @@ class TestE2EOfLLDPLoopDetection:
         cls.net = NetworkTest(CONTROLLER, topo_name='looped')
         cls.net.start(start_controller=False)
         cls.net.restart_kytos_clean()
-        time.sleep(10)
 
     @classmethod
     def teardown_class(cls):

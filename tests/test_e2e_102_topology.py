@@ -182,7 +182,8 @@ class TestE2ETopologyMetadataInjection:
         controller restart (no silent nesting on reload)."""
         # Enable everything so links are discovered via LLDP.
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         link_id = self.any_link_id()
         if not link_id:

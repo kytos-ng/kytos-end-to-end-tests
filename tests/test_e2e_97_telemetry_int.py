@@ -82,7 +82,7 @@ class TestE2ETelemetryINTMefEline(INTHelper):
         cls.net.start(start_controller=False)
         cls.switches = [cls.net.net.get(f"s{i}") for i in range(1, 7)]
         cls.net.restart_kytos_clean()
-        time.sleep(5)
+        cls.net.wait_kytos_buff_low_usage(period=1, usage_limit=5)
 
     @classmethod
     def teardown_class(cls):
@@ -100,7 +100,6 @@ class TestE2ETelemetryINTMefEline(INTHelper):
         """
         self.net.config_all_links_up()
         self.net.restart_kytos_clean()
-        time.sleep(5)
         self.wait_nni_links_up(self.net)
         for intf_id in (self.UNI_A1, self.UNI_Z1, self.UNI_A2, self.UNI_Z2):
             self.wait_interface_active(intf_id, active=True)

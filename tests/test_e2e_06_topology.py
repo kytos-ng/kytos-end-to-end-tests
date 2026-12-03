@@ -19,7 +19,8 @@ class TestE2ETopology:
         # which all elements are enabled in a clean setting
         self.net.config_all_links_up()
         self.net.restart_kytos_clean()
-        time.sleep(20)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
     @classmethod
     def setup_class(cls):

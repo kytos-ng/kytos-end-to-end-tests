@@ -7,6 +7,7 @@ from mock import patch
 import time
 import os
 import requests
+import subprocess
 import hashlib
 
 from collections import defaultdict
@@ -326,6 +327,8 @@ def mongo_client(
 
 
 class NetworkTest:
+    _active = None
+
     def __init__(
         self,
         controller_ip,
@@ -333,6 +336,13 @@ class NetworkTest:
         db_client=mongo_client,
         db_client_options=None,
     ):
+        if NetworkTest._active is not None:
+            try:
+                NetworkTest._active.net.stop()
+            except Exception as exc:
+                error(f"Failed to stop leftover network: {exc}\n")
+            NetworkTest._active = None
+
         # Create an instance of our topology
         mininet.clean.cleanup()
 
@@ -353,6 +363,7 @@ class NetworkTest:
         # setup a wrapper for configLinkStatus
         self.net.orig_configLinkStatus = self.net.configLinkStatus
         self.net.configLinkStatus = self.configLinkStatus
+        NetworkTest._active = self
 
     def start(self, start_controller=True):
         self.net.start()
@@ -360,39 +371,40 @@ class NetworkTest:
             self.start_controller(clean_config=True)
 
     def drop_database(self):
-        """Drop database."""
-        self.db_client.drop_database(self.db_name)
+        """Empty every collection, keeping the indexes."""
+        db = self.db_client[self.db_name]
+        for name in db.list_collection_names():
+            if not name.startswith("system."):
+                db[name].delete_many({})
 
-    def stop_kytosd(self):
+    def _kytosd_alive(self):
+        pids = subprocess.run(["pgrep", "kytosd"], capture_output=True, text=True).stdout.split()
+        if not pids:
+            return False
+        states = subprocess.run(["ps", "-o", "stat=", "-p", ",".join(pids)],
+                                capture_output=True, text=True).stdout.split()
+        return any(not s.startswith("Z") for s in states)  # zombies can't write to mongo
+
+    def stop_kytosd(self, timeout=15):
         """Stop kytosd process."""
-        try:
-            os.system('pkill kytosd')
-            time.sleep(5)
-            pid_path = os.path.join(BASE_ENV, 'var/run/kytos/kytosd.pid')
-            if os.path.exists(pid_path):
-                raise Exception("kytos pid still exists.")
-        except Exception as e:
-            print(f"FAIL to stop kytos after 5 seconds -- {e}. Force stop!")
+        pid_path = os.path.join(BASE_ENV, 'var/run/kytos/kytosd.pid')
+        os.system('pkill kytosd')
+        deadline = time.monotonic() + timeout
+        while self._kytosd_alive() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if self._kytosd_alive():
+            print(f"FAIL to stop kytos after {timeout}s. Force stop!")
             os.system('pkill -9 kytosd')
-            os.system(f"rm -f {pid_path}")
+            deadline = time.monotonic() + 10
+            while self._kytosd_alive() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            time.sleep(1)  # let mongod finish writes it already received
+        os.system(f'rm -f {pid_path}')
 
     def start_controller(self, clean_config=False, enable_all=False,
                          del_flows=False, port=None, database='mongodb',
                          extra_args=os.environ.get("KYTOSD_EXTRA_ARGS", "")):
-        # Restart kytos and check if the napp is still disabled
-        try:
-            os.system('pkill kytosd')
-            # with open('/var/run/kytos/kytosd.pid', "r") as f:
-            #    pid = int(f.read())
-            #    os.kill(pid, signal.SIGTERM)
-            time.sleep(5)
-            pid_path = os.path.join(BASE_ENV, 'var/run/kytos/kytosd.pid')
-            if os.path.exists(pid_path):
-                raise Exception("Kytos pid still exists.")
-        except Exception as e:
-            print("FAIL to stop kytos after 5 seconds -- %s. Force stop!" % e)
-            os.system('pkill -9 kytosd')
-            os.system(f'rm -f {pid_path}')
+        self.stop_kytosd()
 
         if clean_config and database:
             try:
@@ -444,9 +456,14 @@ class NetworkTest:
         # the controller: no row "xyz" in table Controller
         for sw in self.net.switches:
             sw.controllerUUIDs(update=True)
-        while any(not sw.connected() for sw in self.net.switches):
-            time.sleep(1)
-            max_wait += 1
+        pending = list(self.net.switches)
+        while True:
+            # only re-check the switches that weren't connected yet
+            pending = [sw for sw in pending if not sw.connected()]
+            if not pending:
+                return
+            time.sleep(0.2)
+            max_wait += 0.2
             if max_wait > 30:
                 status = [(sw.name, sw.connected()) for sw in self.net.switches]
                 raise Exception('Timeout: timed out waiting switches reconnect. Status %s' % status)
@@ -498,8 +515,8 @@ class NetworkTest:
                 break
             except Exception as exc:
                 last_error = str(exc)
-            time.sleep(1)
-            wait_count += 1
+            time.sleep(0.5)
+            wait_count += 0.5
         else:
             msg = f"Timeout waiting for links. Last error: {last_error}"
             raise Exception(msg)
@@ -617,3 +634,5 @@ class NetworkTest:
     def stop(self):
         self.net.stop()
         mininet.clean.cleanup()
+        if NetworkTest._active is self:
+            NetworkTest._active = None

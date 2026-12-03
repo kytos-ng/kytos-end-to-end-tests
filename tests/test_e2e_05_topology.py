@@ -657,7 +657,8 @@ class TestE2ETopology:
         """
         self.net.config_all_links_up()
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         s1, s2, s3 = self.net.net.get('s1', 's2', 's3')
         endpoint_1 = '00:00:00:00:00:00:00:01:3'
@@ -785,7 +786,8 @@ class TestE2ETopology:
         # Start the controller setting an environment in
         # which all elements are disabled in a clean setting
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         # Make sure the switch is disabled
         api_url = KYTOS_API + '/topology/v3/switches'
@@ -801,7 +803,8 @@ class TestE2ETopology:
         # Start the controller setting an environment in
         # which all elements are disabled in a clean setting
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         # Make sure the interfaces are disabled
         api_url = KYTOS_API + '/topology/v3/interfaces'

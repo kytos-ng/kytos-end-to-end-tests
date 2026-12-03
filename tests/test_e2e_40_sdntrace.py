@@ -25,7 +25,8 @@ class TestE2ESDNTrace:
         It is called at the beginning of each method execution
         """
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
         circuit_id = self.create_evc(400)
         time.sleep(10)
         self.circuit = self.wait_until_evc_is_active(circuit_id)

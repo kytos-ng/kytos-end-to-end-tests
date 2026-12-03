@@ -24,7 +24,8 @@ class TestE2EMefEline:
 
     def setup_method(self, method):
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
     def teardown_method(self, method):
         for link in self.net.net.links:

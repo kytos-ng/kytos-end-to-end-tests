@@ -147,7 +147,8 @@ class TestE2EMefEline:
         """Reset all links up and restart kytos with a clean database."""
         self.net.config_all_links_up()
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
     @classmethod
     def setup_class(cls):

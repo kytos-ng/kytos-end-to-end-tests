@@ -18,7 +18,8 @@ class TestE2EMefEline:
         It is called at the beginning of every class method execution
         """
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
     @classmethod
     def setup_class(cls):

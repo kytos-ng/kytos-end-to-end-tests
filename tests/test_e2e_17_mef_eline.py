@@ -40,7 +40,8 @@ class TestE2EMefEline:
         self.net.config_all_links_up()
         # Start the controller with all elements enabled and clean database
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
     @classmethod
     def setup_class(cls):

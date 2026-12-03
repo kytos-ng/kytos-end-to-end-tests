@@ -74,7 +74,7 @@ class TestE2ETelemetryINTApi(INTHelper):
         cls.net.start(start_controller=False)
         cls.switches = [cls.net.net.get(f"s{i}") for i in range(1, 7)]
         cls.net.restart_kytos_clean()
-        time.sleep(5)
+        cls.net.wait_kytos_buff_low_usage(period=1, usage_limit=5)
 
     @classmethod
     def teardown_class(cls):
@@ -91,8 +91,8 @@ class TestE2ETelemetryINTApi(INTHelper):
         """
         self.net.config_all_links_up()
         self.net.restart_kytos_clean()
-        time.sleep(5)
         self.wait_nni_links_up(self.net)
+        self.net.wait_kytos_buff_low_usage(period=1, usage_limit=5)
         self.delete_all_evcs()
         self.wait_no_evc_flows(self.switches)
 

@@ -76,7 +76,8 @@ class TestE2EMaintenance:
 
     def restart_and_create_circuit(self):
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
         evc_id = self.create_circuit(100)
         time.sleep(10)
         return evc_id
@@ -218,7 +219,8 @@ class TestE2EMaintenance:
             /api/kytos/maintenance/v1 on POST
         """
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         # Sets up the maintenance window information
         mw_start_delay = 60
@@ -248,7 +250,8 @@ class TestE2EMaintenance:
             /api/kytos/maintenance/v1 on POST
         """
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         # Sets up the maintenance window information
         mw_start_delay = 60
@@ -276,7 +279,8 @@ class TestE2EMaintenance:
             /api/kytos/maintenance/v1 on POST
         """
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         # Sets up the maintenance window information
         mw_start_delay = 60
@@ -303,7 +307,8 @@ class TestE2EMaintenance:
             /api/kytos/maintenance/v1 on POST
         """
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         # Sets up a wrong maintenance window data
         payload = {}
@@ -419,7 +424,8 @@ class TestE2EMaintenance:
             /api/kytos/maintenance/v1/{mw_id} on PATCH
         """
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         mw_id = "c16f5bbc4d004f018a76b22f677f8c2a"
 
@@ -550,7 +556,8 @@ class TestE2EMaintenance:
             /api/kytos/maintenance/v1/{mw_id} on PATCH
         """
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         # Sets up the maintenance window information
         mw_start_delay = 60
@@ -596,7 +603,8 @@ class TestE2EMaintenance:
             /api/kytos/maintenance/v1/{mw_id} on PATCH
         """
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         # Sets up maintenance window information
         mw_start_delay = 60
@@ -869,7 +877,8 @@ class TestE2EMaintenance:
             /api/kytos/maintenance/v1/{mw_id} on DELETE
         """
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         mw_id = "c16f5bbc4d004f018a76b22f677f8c2a"
 
@@ -956,7 +965,8 @@ class TestE2EMaintenance:
             /api/kytos/maintenance/v1/{mw_id}/end on PATCH
         """
         self.net.restart_kytos_clean()
-        time.sleep(5)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         mw_id = "c16f5bbc4d004f018a76b22f677f8c2a"
 
@@ -1227,7 +1237,8 @@ class TestE2EMaintenance:
 
     def test_125_multiple_payload_item_filtering(self):
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         start = datetime.utcnow() + timedelta(days=1)
         end = start + timedelta(hours=2)
@@ -1264,7 +1275,8 @@ class TestE2EMaintenance:
 
     def test_130_switch_payload_filtering(self):
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         start = datetime.utcnow() + timedelta(days=1)
         end = start + timedelta(hours=2)
@@ -1292,7 +1304,8 @@ class TestE2EMaintenance:
 
     def test_135_interface_payload_filtering(self):
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         start = datetime.utcnow() + timedelta(days=1)
         end = start + timedelta(hours=2)
@@ -1320,7 +1333,8 @@ class TestE2EMaintenance:
 
     def test_140_link_payload_filtering(self):
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
         start = datetime.utcnow() + timedelta(days=1)
         end = start + timedelta(hours=2)

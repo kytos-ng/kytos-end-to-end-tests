@@ -24,7 +24,7 @@ class TestE2ESDNTrace:
         It is called at the beginning of each method execution
         """
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.wait_kytos_buff_low_usage(period=1, usage_limit=5)
 
     def test_001_run_sdntrace_with_goto_table_intra(cls):
         """Run SDNTrace-CP for instruction type goto_table for the intra case:

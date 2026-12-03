@@ -30,7 +30,9 @@ class TestE2EOfLLDP:
         It is called at the beginning of every class method execution
         """
         self.net.restart_kytos_clean()
-        time.sleep(10)
+        self.net.config_all_links_up()
+        self.net.wait_kytos_links(status="UP")
+        self.net.wait_kytos_buff_low_usage(period=1)
 
     def restart(self, clean_config=False, enable_all=True, wait_for=10):
         self.net.start_controller(clean_config=clean_config, enable_all=enable_all)
