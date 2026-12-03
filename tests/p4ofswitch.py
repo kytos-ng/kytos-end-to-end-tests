@@ -244,10 +244,44 @@ class P4OfSwitch(DockerSwitch):
         ports = self.dpctl("dump-ports --no-names")
         return list(map(int, re.findall(r"\sport\s+([0-9]+):\s", ports)))
 
+    _removed = False
+
+    def terminate(self):
+        """Remove the container only once.
+
+        Mininet.stop() calls terminate() on every switch right after
+        batchShutdown(). Without this guard each switch runs `docker rm -f`
+        again on a container that is already gone. If that rm fails,
+        DockerNode.terminate() then does `kill -9` on a PID the kernel may
+        have reused, plus a 1s sleep.
+        """
+        if self._removed:
+            return
+        super().terminate()
+        self._removed = True
+        self._close_shell()
+
+    def _close_shell(self):
+        """Reap the `docker run` client and close its pty.
+
+        DockerNode.terminate() does not call Node.cleanup(), so these fds
+        and the client process were left behind for every switch."""
+        if not self.shell:
+            return
+        try:
+            self.shell.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.shell.kill()
+            self.shell.wait()
+        self.stdin.close()
+        os.close(self.slave)
+        self.shell = None
+
     @classmethod
-    def batchShutdown( cls, switches, run=quietRun ):
-        """Shut down a list of P4OfSwitch switches"""
-        run("docker rm -f " + " ".join([sw.name for sw in switches]))
-        for sw in switches:
-            sw.terminate()
+    def batchShutdown(cls, switches, run=quietRun):  # pylint: disable=unused-argument
+        """Remove all switch containers in parallel. Each switch keeps
+        DockerNode's own fallback if its `docker rm -f` fails."""
+        if switches:
+            with ThreadPoolExecutor(max_workers=len(switches)) as pool:
+                list(pool.map(lambda sw: sw.terminate(), switches))
         return switches
