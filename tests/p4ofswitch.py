@@ -8,6 +8,7 @@ import time
 from mininet.nodelib import DockerSwitch
 from mininet.log import error, info
 from mininet.util import quietRun
+from concurrent.futures import ThreadPoolExecutor
 
 
 P4OFSWITCH_ARCH = os.environ.get("P4OFSWITCH_ARCH", "tf1")
@@ -43,6 +44,24 @@ if os.environ.get("SWITCH_CLASS") == "P4OfSwitch" and not MYLOCALIP:
     MYLOCALIP = output
 
 
+_IMAGE_PULLED = False
+
+
+def pull_image_once():
+    """Pull the switch image once per test session.
+
+    Every topology used to create its switches with pull="always", which hits
+    the registry once per switch per test file. Pulling once up front keeps the
+    local copy current, and the switches then only use the local image.
+    """
+    global _IMAGE_PULLED
+    if _IMAGE_PULLED:
+        return
+    info(f"*** Pulling {P4OFSWITCH_IMAGE}\n")
+    subprocess.run(["docker", "pull", P4OFSWITCH_IMAGE], check=True)
+    _IMAGE_PULLED = True
+
+
 class P4OfSwitch(DockerSwitch):
     """P4OfSwitch (P4OfAgent + AmLight P4 pipeline)."""
 
@@ -50,10 +69,12 @@ class P4OfSwitch(DockerSwitch):
         """create p4ofswitch instance."""
         self.arch = P4OFSWITCH_ARCH
         self.controllers = []
+        self.batch = True
+        pull_image_once()
         super().__init__(
             name,
             image=P4OFSWITCH_IMAGE,
-            pull="always",
+            pull="missing",
             env=[
                 f"ARCH={self.arch}",
                 "MIN_RETRY_DELAY=2",
@@ -85,8 +106,8 @@ class P4OfSwitch(DockerSwitch):
         if output:
             error(f"Failed to run node={self.name} cmd={cmd}: {output}")
 
-    def start(self, controllers):
-        """Start p4ofswitch instance."""
+    def _start(self, controllers):
+        """Boot wait, DPID, ports and controllers."""
         self.wait_start()
 
         # configure DPID
@@ -103,9 +124,18 @@ class P4OfSwitch(DockerSwitch):
         output = self.cmd(cmd)
         if output:
             error(f"Failed to run node={self.name} cmd={cmd}: {output}")
-        for intf in self.intfs.values():
-            if intf.link:
-                self.setup_intf(intf)
+        portnos = sorted(
+            self.intf_name_to_number(intf.name)
+            for intf in self.intfs.values()
+            if intf.link
+        )
+        if portnos:
+            # one call for all ports in use instead of one per port
+            ports = ",".join(map(str, portnos))
+            cmd = f"p4ofagent --timeout 120 set config port portno {ports} --portdown off"
+            output = self.cmd(cmd)
+            if output:
+                error(f"Failed to run node={self.name} cmd={cmd}: {output}")
 
         # configure controllers
         i = 0
@@ -123,6 +153,26 @@ class P4OfSwitch(DockerSwitch):
                 error(
                     f"\nFailed to run node={self.name} cmd={cmd_str}: {output}"
                 )
+
+    def start(self, controllers):
+        """Start p4ofswitch instance."""
+        if self.batch:
+            self._pending_controllers = controllers
+            return
+        self._start(controllers)
+
+    @classmethod
+    def batchStartup(cls, switches, run=None):  # pylint: disable=unused-argument
+        """Start all switches in parallel: most of it is waiting for each
+        switch to boot and for p4ofagent to apply the port config."""
+        switches = [sw for sw in switches if sw.batch]
+        if switches:
+            with ThreadPoolExecutor(max_workers=len(switches)) as pool:
+                list(pool.map(lambda sw: sw._start(sw._pending_controllers), switches))
+        for sw in switches:
+            # a later start() (e.g. restarting one switch) runs inline
+            sw.batch = False
+        return switches
 
     def connected(self):
         output = self.cmd("p4ofagent show config controller")
