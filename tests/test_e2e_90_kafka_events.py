@@ -88,8 +88,7 @@ class TestE2EKafkaEvents:
         response = requests.post(
             api_url,
             data=json.dumps(payload),
-            headers={'Content-type': 'application/json'},
-            timeout=5
+            headers={'Content-type': 'application/json'}
         )
 
         assert response.status_code == 201, response.text
@@ -127,6 +126,58 @@ class TestE2EKafkaEvents:
         assert found
 
         await consumer.stop()
+    def test_02_napp_get_topics(self):
+        """
+        Test that the napp returns the correct topics and patterns
+        """
+        api_url = KYTOS_API + '/kafka_events/v1/topics'
+
+        response = requests.get(
+            api_url,
+            headers={'Content-type': 'application/json'},
+        )
+        
+        data = response.json()
+        assert response.status_code == 200, response.text
+        assert "allowed" in data
+        assert "blocked" in data
+
+ 
+
+    
+    
+   
+    def test_04_napp_delete_topic_pattern(self):
+        """
+        Tests that a pattern can be deleted. 
+        Recommend using get_topics to see if a topic was there or wasn't. 
+        """
+        TOPICS_ENDPOINT = KYTOS_API + '/kafka_events/v1/topics'
+        HEADERS = {'Content-type', 'application/json'}
+
+        #pattern to delete, must be changed.
+        pattern = 2
+
+        #1. Remove the pattern (kafka_events is a pattern created)
+        response = requests.delete(TOPICS_ENDPOINT, json={"pattern": pattern, })
+
+        assert response.status_code == 200, response.text
+
+
+    def test_03_napp_add_topic_pattern(self):
+        """Test that a topic pattern can be created through the topics endpoint."""
+        TOPICS_ENDPOINT = KYTOS_API + '/kafka_events/v1/topics'
+        HEADERS = {'Content-type': 'application/json'}
+
+        
+
+        response = requests.post(
+        TOPICS_ENDPOINT,
+        json={"e2e_testing_topic": ["kytos/of_core.v0x04.messages.in.ofpt_multipart_reply"]},
+        headers=HEADERS,
+        timeout=10,
+        )
+        assert response.status_code == 201, response.text
 
     def test_105_topic_already_added(self):
         """
