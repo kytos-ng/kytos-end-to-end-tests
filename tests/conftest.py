@@ -1,6 +1,40 @@
 import pytest
 from datetime import datetime
 
+from tests import env_info
+
+ENV_INFO_KEY = pytest.StashKey[dict]()
+
+
+def _get_env_info(config):
+    """Collect the environment info once per session."""
+    if ENV_INFO_KEY not in config.stash:
+        try:
+            config.stash[ENV_INFO_KEY] = env_info.collect(
+                config.rootpath, verbose=config.option.verbose > 0
+            )
+        except Exception as exc:  # never break the test session
+            config.stash[ENV_INFO_KEY] = {"error": repr(exc)}
+    return config.stash[ENV_INFO_KEY]
+
+
+def pytest_report_header(config):
+    """Summarize e2e repo, kytos/napps versions and test env vars."""
+    info = _get_env_info(config)
+    if "error" in info:
+        return [f"e2e env info: failed to collect ({info['error']})"]
+    return env_info.header_lines(info, verbose=config.option.verbose > 0)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _record_env_info(request, record_testsuite_property):
+    """Store the same env info as testsuite properties in --junitxml."""
+    info = _get_env_info(request.config)
+    if "error" in info:
+        return
+    for name, value in env_info.junit_properties(info):
+        record_testsuite_property(name, value)
+
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
