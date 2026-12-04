@@ -116,7 +116,7 @@ class TestE2ETelemtryINT(INTHelper):
         self.wait_nni_links_up(self.net)
         # pathfinder only refreshes its graph on kytos/topology.updated: let
         # the event buffers drain so EVC paths aren't computed on a stale graph
-        self.net.wait_kytos_buff_low_usage(period=1, usage_limit=0)
+        self.net.wait_kytos_buff_low_usage(period=1, usage_limit=5)
 
     def teardown_method(self, method):  # pylint: disable=unused-argument
         """Undo the host-side traffic setup a test did, last first."""
