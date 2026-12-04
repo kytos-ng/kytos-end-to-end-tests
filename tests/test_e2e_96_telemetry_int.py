@@ -32,7 +32,7 @@ from .helpers import NetworkTest
 from .int_helpers import INTHelper
 
 
-@pytest.mark.skipif(
+requires_int = pytest.mark.skipif(
     os.environ.get("SWITCH_CLASS") not in ("NoviSwitch", "P4OfSwitch")
     or (
         os.environ.get("SWITCH_CLASS") == "NoviSwitch"
@@ -40,8 +40,12 @@ from .int_helpers import INTHelper
     ),
     reason="telemetry_int e2e tests need an INT capable switch backend",
 )
-class TestE2ETelemetryINTApi(INTHelper):
-    """End-to-end tests for the telemetry_int REST API."""
+
+_NET = None
+
+
+class _TelemetryINTApiBase(INTHelper):
+    """Topology, constants and helpers shared by the INT API test classes."""
 
     controller = "127.0.0.1"
     net = None
@@ -69,32 +73,19 @@ class TestE2ETelemetryINTApi(INTHelper):
 
     @classmethod
     def setup_class(cls):
-        """Start the topology once and bring up a clean controller."""
-        cls.net = NetworkTest(cls.controller, topo_name="amlight_intlab")
-        cls.net.start(start_controller=False)
+        """Start the topology on first use (the classes below share it) and
+        bring up a clean controller."""
+        global _NET  # pylint: disable=global-statement
+        if _NET is None:
+            _NET = NetworkTest(cls.controller, topo_name="amlight_intlab")
+            _NET.start(start_controller=False)
+        cls.net = _NET
         cls.switches = [cls.net.net.get(f"s{i}") for i in range(1, 7)]
+        cls.net.config_all_links_up()
         cls.net.restart_kytos_clean()
+        cls.wait_nni_links_up(cls.net)
         cls.net.wait_kytos_buff_low_usage(period=1, usage_limit=5)
 
-    @classmethod
-    def teardown_class(cls):
-        """Called once after all tests in the class have finished."""
-        cls.net.stop()
-
-    def setup_method(self, method):  # pylint: disable=unused-argument
-        """Restart kytos clean before every test.
-
-        A lighter reset (delete the EVCs, wait for their flows to go) saves the
-        40-70 s this costs but does not hold: from roughly the fifteenth test
-        onwards mef_eline stops computing paths for new EVCs even though the
-        reset reports a clean, fully UP topology.
-        """
-        self.net.config_all_links_up()
-        self.net.restart_kytos_clean()
-        self.wait_nni_links_up(self.net)
-        self.net.wait_kytos_buff_low_usage(period=1, usage_limit=5)
-        self.delete_all_evcs()
-        self.wait_no_evc_flows(self.switches)
 
     def create_evc(self, vlan_id, uni_a=UNI_A1, uni_z=UNI_Z1, **kwargs):
         """Create a dynamic EVPL and wait for it to be fully provisioned.
@@ -162,6 +153,234 @@ class TestE2ETelemetryINTApi(INTHelper):
             previous = current
             time.sleep(3)
         return self.get_evc_telemetry(evc_id)
+
+
+@requires_int
+class TestE2ETelemetryINTApiNoRestart(_TelemetryINTApiBase):
+    """API-only and negative tests that need no path computation.
+
+    Kytos is restarted once for the class and only the EVCs are cleaned
+    between tests. Tests creating inter-switch EVCs stay in
+    TestE2ETelemetryINTApi, which restarts Kytos before each test so that
+    mef_eline keeps computing paths. Intra-switch EVCs need no path.
+    """
+
+    def setup_method(self, method):  # pylint: disable=unused-argument
+        """Remove the EVCs (and their flows) a previous test left behind."""
+        self.delete_all_evcs()
+        self.wait_no_evc_flows(self.switches)
+
+    def test_300_intra_switch_evc_requires_proxy_port(self):
+        """An intra-switch EVC cannot have INT without proxy ports.
+
+        ``_validate_proxy_ports_symmetry`` raises ``ProxyPortRequired``, which
+        the handler maps to 409.
+        """
+        evc_id = self.create_intra_evc()
+
+        response = self.int_enable([evc_id])
+        assert response.status_code == 409, response.text
+        assert "intra-EVC must use proxy ports" in self.error_description(response)
+
+        assert self.get_evc_telemetry(evc_id) == {}, self.get_evc_telemetry(evc_id)
+        self.assert_no_int_flows(self.switches, evc_id)
+
+    @pytest.mark.xfail(
+        reason="returns 500: with proxy_port_enabled false the source flow "
+        "builder dereferences the missing dst_uni['proxy_port'] (KeyError) "
+        "before ProxyPortRequired can be raised",
+        strict=True,
+    )
+    def test_303_intra_switch_evc_proxy_port_enabled_false_requires_proxy_port(
+        self,
+    ):
+        """An intra-switch EVC needs proxy ports even with the flag off.
+
+        Same contract as test_300: a 409, and nothing installed.
+        """
+        evc_id = self.create_intra_evc(903)
+
+        response = self.int_enable([evc_id], proxy_port_enabled=False)
+        assert response.status_code == 409, response.text
+        assert "intra-EVC must use proxy ports" in self.error_description(response)
+
+        self.assert_no_int_flows(self.switches, evc_id)
+
+    def test_305_intra_switch_expected_flows_and_consistency_require_proxy_port(
+        self,
+    ):
+        """expected_flows and check_consistency 409 on an intra-switch EVC
+        without proxy ports."""
+        evc_id = self.create_intra_evc(905)
+
+        response = self.int_expected_flows_response([evc_id])
+        assert response.status_code == 409, response.text
+        assert "proxy ports" in self.error_description(response)
+
+        response = self.int_check_consistency([evc_id])
+        assert response.status_code == 409, response.text
+
+    def test_315_unknown_evc_id(self):
+        """Unknown EVC ids are 404."""
+        assert self.int_enable([self.UNKNOWN_EVC_ID]).status_code == 404
+        assert self.int_disable([self.UNKNOWN_EVC_ID]).status_code == 404
+        assert (
+            self.int_expected_flows_response([self.UNKNOWN_EVC_ID]).status_code == 404
+        )
+
+    @pytest.mark.xfail(
+        reason="returns 409: redeploy_int runs _validate_has_int() before the "
+        "not found check, and an unknown id maps to {}, so EVCHasNoINT is "
+        "raised instead of EVCNotFound",
+        strict=True,
+    )
+    def test_316_unknown_evc_id_redeploy(self):
+        """Redeploying an unknown EVC id is a 404, like the other endpoints."""
+        response = self.int_redeploy([self.UNKNOWN_EVC_ID])
+        assert response.status_code == 404, response.text
+
+    @pytest.mark.parametrize(
+        "path,method",
+        [
+            ("evc/enable", "post"),
+            ("evc/disable", "post"),
+            ("evc/redeploy", "patch"),
+            ("evc/expected_flows", "post"),
+            ("evc/check_consistency", "post"),
+        ],
+    )
+    def test_320_malformed_payload(self, path, method):
+        """Every evc_ids endpoint rejects a malformed or missing payload with a 400.
+
+        This is the one place that bypasses INTHelper and calls requests
+        directly: the whole point is to send bodies the facade's wrappers would
+        never build.
+        """
+        url = f"{self.int_api}/{path}"
+        send = getattr(requests, method)
+        timeout = self.timeout
+
+        for payload in (
+            {},
+            {"evc_ids": "abc"},
+            {"evc_ids": [1, 2]},
+            {"evc_ids": ["023766c105686749"]},
+            {"evc_ids": ["3766C105686749"]},
+            {"evc_ids": ["3766c10568674"]},
+            {"evc_ids": ["zzzzzzzzzzzzzz"]},
+        ):
+            response = send(url, json=payload, timeout=timeout)
+            assert response.status_code == 400, (payload, response.text)
+
+        response = send(url, timeout=timeout)
+        assert response.status_code == 400, response.text
+
+    def test_330_proxy_port_api_unknown_interface(self):
+        """The proxy-port endpoints 404 on an interface that does not exist."""
+        response = self.int_add_proxy_port(self.UNKNOWN_INTF, self.LOOP_PORT_A)
+        assert response.status_code == 404, response.text
+        assert "not found" in self.error_description(response)
+
+        response = self.int_del_proxy_port(self.UNKNOWN_INTF)
+        assert response.status_code == 404, response.text
+
+    def test_335_proxy_port_api_not_looped(self):
+        """A port that exists but is not looped cannot be a proxy port."""
+        response = self.int_add_proxy_port(self.UNI_A1, self.NOT_LOOPED_PORT)
+        assert response.status_code == 404, response.text
+        assert "isn't looped" in self.error_description(response)
+
+    def test_340_proxy_port_crud_api_only(self):
+        """Proxy-port CRUD over the API, with the loop interfaces DOWN.
+
+        ``of_lldp`` writes the ``looped`` metadata before acting on
+        ``LLDP_LOOP_ACTIONS``, so ``ProxyPort.destination`` resolves even though
+        the loop ends up disabled. That makes the API surface testable without
+        a working loop: an unforced POST must refuse a DOWN proxy port, and
+        ``force=true`` must accept it. No data plane is asserted.
+        """
+        looped = self.require_looped_interface(f"{self.DPID_S1}:{self.LOOP_PORT_A}")
+        assert looped["port_numbers"], looped
+        try:
+            response = self.int_add_proxy_port(self.UNI_A1, self.LOOP_PORT_A)
+            assert response.status_code == 409, response.text
+            assert "isn't UP" in self.error_description(response)
+
+            response = self.int_add_proxy_port(
+                self.UNI_A1, self.LOOP_PORT_A, force=True
+            )
+            assert response.status_code == 200, response.text
+
+            listed = {
+                entry["uni"]["id"]: entry["proxy_port"]
+                for entry in self.int_list_proxy_ports()
+            }
+            assert self.UNI_A1 in listed, listed
+            assert listed[self.UNI_A1]["port_number"] == self.LOOP_PORT_A, listed
+
+            response = self.int_add_proxy_port(
+                self.UNI_A1, self.LOOP_PORT_A, force=True
+            )
+            assert response.status_code == 200, response.text
+
+            self.require_looped_interface(f"{self.DPID_S1}:{self.LOOP_PORT_A_ALT}")
+            response = self.int_add_proxy_port(
+                self.UNI_A1, self.LOOP_PORT_A_ALT, force=True
+            )
+            assert response.status_code == 200, response.text
+            listed = {
+                entry["uni"]["id"]: entry["proxy_port"]
+                for entry in self.int_list_proxy_ports()
+            }
+            assert listed[self.UNI_A1]["port_number"] == self.LOOP_PORT_A_ALT, listed
+
+            response = self.int_del_proxy_port(self.UNI_A1, force=True)
+            assert response.status_code == 200, response.text
+            listed = {entry["uni"]["id"] for entry in self.int_list_proxy_ports()}
+            assert self.UNI_A1 not in listed, listed
+
+            response = self.int_del_proxy_port(self.UNI_A1, force=True)
+            assert response.status_code == 200, response.text
+        finally:
+            self.int_del_proxy_port(self.UNI_A1, force=True)
+
+    def test_345_proxy_port_dedicated_validation(self):
+        """A proxy port cannot be shared between two UNIs."""
+        self.require_looped_interface(f"{self.DPID_S1}:{self.LOOP_PORT_A}")
+        try:
+            response = self.int_add_proxy_port(
+                self.UNI_A1, self.LOOP_PORT_A, force=True
+            )
+            assert response.status_code == 200, response.text
+
+            response = self.int_add_proxy_port(
+                self.UNI_A2, self.LOOP_PORT_A, force=True
+            )
+            assert response.status_code == 409, response.text
+            assert "dedicated proxy_port" in self.error_description(response)
+        finally:
+            self.int_del_proxy_port(self.UNI_A1, force=True)
+
+
+@requires_int
+class TestE2ETelemetryINTApi(_TelemetryINTApiBase):
+    """telemetry_int REST API tests that create inter-switch EVCs, with a
+    clean Kytos restart before each test."""
+
+    def setup_method(self, method):  # pylint: disable=unused-argument
+        """Restart kytos clean before every test.
+
+        A lighter reset (delete the EVCs, wait for their flows to go) saves the
+        40-70 s this costs but does not hold: from roughly the fifteenth test
+        onwards mef_eline stops computing paths for new EVCs even though the
+        reset reports a clean, fully UP topology.
+        """
+        self.net.config_all_links_up()
+        self.net.restart_kytos_clean()
+        self.wait_nni_links_up(self.net)
+        self.net.wait_kytos_buff_low_usage(period=1, usage_limit=5)
+        self.delete_all_evcs()
+        self.wait_no_evc_flows(self.switches)
 
     def test_100_enable_idempotency(self):
         """Enabling INT twice conflicts, unless force is used.
@@ -686,56 +905,6 @@ class TestE2ETelemetryINTApi(INTHelper):
         assert response.status_code == 200, response.text
         self.assert_compare_clean()
 
-    def test_300_intra_switch_evc_requires_proxy_port(self):
-        """An intra-switch EVC cannot have INT without proxy ports.
-
-        ``_validate_proxy_ports_symmetry`` raises ``ProxyPortRequired``, which
-        the handler maps to 409.
-        """
-        evc_id = self.create_intra_evc()
-
-        response = self.int_enable([evc_id])
-        assert response.status_code == 409, response.text
-        assert "intra-EVC must use proxy ports" in self.error_description(response)
-
-        assert self.get_evc_telemetry(evc_id) == {}, self.get_evc_telemetry(evc_id)
-        self.assert_no_int_flows(self.switches, evc_id)
-
-    @pytest.mark.xfail(
-        reason="returns 500: with proxy_port_enabled false the source flow "
-        "builder dereferences the missing dst_uni['proxy_port'] (KeyError) "
-        "before ProxyPortRequired can be raised",
-        strict=True,
-    )
-    def test_303_intra_switch_evc_proxy_port_enabled_false_requires_proxy_port(
-        self,
-    ):
-        """An intra-switch EVC needs proxy ports even with the flag off.
-
-        Same contract as test_300: a 409, and nothing installed.
-        """
-        evc_id = self.create_intra_evc(903)
-
-        response = self.int_enable([evc_id], proxy_port_enabled=False)
-        assert response.status_code == 409, response.text
-        assert "intra-EVC must use proxy ports" in self.error_description(response)
-
-        self.assert_no_int_flows(self.switches, evc_id)
-
-    def test_305_intra_switch_expected_flows_and_consistency_require_proxy_port(
-        self,
-    ):
-        """expected_flows and check_consistency 409 on an intra-switch EVC
-        without proxy ports."""
-        evc_id = self.create_intra_evc(905)
-
-        response = self.int_expected_flows_response([evc_id])
-        assert response.status_code == 409, response.text
-        assert "proxy ports" in self.error_description(response)
-
-        response = self.int_check_consistency([evc_id])
-        assert response.status_code == 409, response.text
-
     def test_310_proxy_port_enabled_true_without_metadata(self):
         """``proxy_port_enabled: true`` needs proxy ports on both UNIs."""
         evc_id = self.create_evc(910)
@@ -744,25 +913,6 @@ class TestE2ETelemetryINTApi(INTHelper):
         assert response.status_code == 409, response.text
         assert "must have both proxy ports set" in self.error_description(response)
         self.assert_no_int_flows(self.switches, evc_id)
-
-    def test_315_unknown_evc_id(self):
-        """Unknown EVC ids are 404."""
-        assert self.int_enable([self.UNKNOWN_EVC_ID]).status_code == 404
-        assert self.int_disable([self.UNKNOWN_EVC_ID]).status_code == 404
-        assert (
-            self.int_expected_flows_response([self.UNKNOWN_EVC_ID]).status_code == 404
-        )
-
-    @pytest.mark.xfail(
-        reason="returns 409: redeploy_int runs _validate_has_int() before the "
-        "not found check, and an unknown id maps to {}, so EVCHasNoINT is "
-        "raised instead of EVCNotFound",
-        strict=True,
-    )
-    def test_316_unknown_evc_id_redeploy(self):
-        """Redeploying an unknown EVC id is a 404, like the other endpoints."""
-        response = self.int_redeploy([self.UNKNOWN_EVC_ID])
-        assert response.status_code == 404, response.text
 
     def test_317_unknown_evc_id_forced_disable(self):
         """A forced disable tries even when the EVC isn't found, per openapi.yml,
@@ -778,42 +928,6 @@ class TestE2ETelemetryINTApi(INTHelper):
         )
         self.assert_no_int_flows(self.switches, evc_id)
 
-    @pytest.mark.parametrize(
-        "path,method",
-        [
-            ("evc/enable", "post"),
-            ("evc/disable", "post"),
-            ("evc/redeploy", "patch"),
-            ("evc/expected_flows", "post"),
-            ("evc/check_consistency", "post"),
-        ],
-    )
-    def test_320_malformed_payload(self, path, method):
-        """Every evc_ids endpoint rejects a malformed or missing payload with a 400.
-
-        This is the one place that bypasses INTHelper and calls requests
-        directly: the whole point is to send bodies the facade's wrappers would
-        never build.
-        """
-        url = f"{self.int_api}/{path}"
-        send = getattr(requests, method)
-        timeout = self.timeout
-
-        for payload in (
-            {},
-            {"evc_ids": "abc"},
-            {"evc_ids": [1, 2]},
-            {"evc_ids": ["023766c105686749"]},
-            {"evc_ids": ["3766C105686749"]},
-            {"evc_ids": ["3766c10568674"]},
-            {"evc_ids": ["zzzzzzzzzzzzzz"]},
-        ):
-            response = send(url, json=payload, timeout=timeout)
-            assert response.status_code == 400, (payload, response.text)
-
-        response = send(url, timeout=timeout)
-        assert response.status_code == 400, response.text
-
     def test_325_check_consistency_bad_query_params(self):
         """check_consistency validates its query parameter enums."""
         evc_id = self.create_int_evc(915)
@@ -823,92 +937,6 @@ class TestE2ETelemetryINTApi(INTHelper):
 
         response = self.int_check_consistency([evc_id], inconsistent_action="bogus")
         assert response.status_code == 400, response.text
-
-    def test_330_proxy_port_api_unknown_interface(self):
-        """The proxy-port endpoints 404 on an interface that does not exist."""
-        response = self.int_add_proxy_port(self.UNKNOWN_INTF, self.LOOP_PORT_A)
-        assert response.status_code == 404, response.text
-        assert "not found" in self.error_description(response)
-
-        response = self.int_del_proxy_port(self.UNKNOWN_INTF)
-        assert response.status_code == 404, response.text
-
-    def test_335_proxy_port_api_not_looped(self):
-        """A port that exists but is not looped cannot be a proxy port."""
-        response = self.int_add_proxy_port(self.UNI_A1, self.NOT_LOOPED_PORT)
-        assert response.status_code == 404, response.text
-        assert "isn't looped" in self.error_description(response)
-
-    def test_340_proxy_port_crud_api_only(self):
-        """Proxy-port CRUD over the API, with the loop interfaces DOWN.
-
-        ``of_lldp`` writes the ``looped`` metadata before acting on
-        ``LLDP_LOOP_ACTIONS``, so ``ProxyPort.destination`` resolves even though
-        the loop ends up disabled. That makes the API surface testable without
-        a working loop: an unforced POST must refuse a DOWN proxy port, and
-        ``force=true`` must accept it. No data plane is asserted.
-        """
-        looped = self.require_looped_interface(f"{self.DPID_S1}:{self.LOOP_PORT_A}")
-        assert looped["port_numbers"], looped
-        try:
-            response = self.int_add_proxy_port(self.UNI_A1, self.LOOP_PORT_A)
-            assert response.status_code == 409, response.text
-            assert "isn't UP" in self.error_description(response)
-
-            response = self.int_add_proxy_port(
-                self.UNI_A1, self.LOOP_PORT_A, force=True
-            )
-            assert response.status_code == 200, response.text
-
-            listed = {
-                entry["uni"]["id"]: entry["proxy_port"]
-                for entry in self.int_list_proxy_ports()
-            }
-            assert self.UNI_A1 in listed, listed
-            assert listed[self.UNI_A1]["port_number"] == self.LOOP_PORT_A, listed
-
-            response = self.int_add_proxy_port(
-                self.UNI_A1, self.LOOP_PORT_A, force=True
-            )
-            assert response.status_code == 200, response.text
-
-            self.require_looped_interface(f"{self.DPID_S1}:{self.LOOP_PORT_A_ALT}")
-            response = self.int_add_proxy_port(
-                self.UNI_A1, self.LOOP_PORT_A_ALT, force=True
-            )
-            assert response.status_code == 200, response.text
-            listed = {
-                entry["uni"]["id"]: entry["proxy_port"]
-                for entry in self.int_list_proxy_ports()
-            }
-            assert listed[self.UNI_A1]["port_number"] == self.LOOP_PORT_A_ALT, listed
-
-            response = self.int_del_proxy_port(self.UNI_A1, force=True)
-            assert response.status_code == 200, response.text
-            listed = {entry["uni"]["id"] for entry in self.int_list_proxy_ports()}
-            assert self.UNI_A1 not in listed, listed
-
-            response = self.int_del_proxy_port(self.UNI_A1, force=True)
-            assert response.status_code == 200, response.text
-        finally:
-            self.int_del_proxy_port(self.UNI_A1, force=True)
-
-    def test_345_proxy_port_dedicated_validation(self):
-        """A proxy port cannot be shared between two UNIs."""
-        self.require_looped_interface(f"{self.DPID_S1}:{self.LOOP_PORT_A}")
-        try:
-            response = self.int_add_proxy_port(
-                self.UNI_A1, self.LOOP_PORT_A, force=True
-            )
-            assert response.status_code == 200, response.text
-
-            response = self.int_add_proxy_port(
-                self.UNI_A2, self.LOOP_PORT_A, force=True
-            )
-            assert response.status_code == 409, response.text
-            assert "dedicated proxy_port" in self.error_description(response)
-        finally:
-            self.int_del_proxy_port(self.UNI_A1, force=True)
 
     def test_350_proxy_port_asymmetry_validation(self):
         """Adding a proxy port to one UNI of an INT EVC is an asymmetry.
@@ -1257,3 +1285,11 @@ class TestE2ETelemetryINTApi(INTHelper):
         finally:
             self.int_del_proxy_port(self.UNI_A1, force=True)
             self.int_del_proxy_port(self.UNI_Z1, force=True)
+
+
+def teardown_module(module):  # pylint: disable=unused-argument
+    """Stop the topology shared by the classes of this module."""
+    global _NET  # pylint: disable=global-statement
+    if _NET is not None:
+        _NET.stop()
+        _NET = None
