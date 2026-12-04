@@ -77,13 +77,21 @@ def available_tags(interfaces) -> dict:
     return {i: data[i]["available_tags"] for i in interfaces}
 
 
+# OFPP_LOCAL: EVCs never use it, and of_lldp may reserve its VLAN there late
+# (seen on P4OfSwitch), after a test already took its baseline
+OFPP_LOCAL = 4294967294
+
+
 def all_available_tags() -> dict:
-    """Available tags for every interface (leak-check baseline)."""
+    """Available tags for every interface but LOCAL (leak-check baseline)."""
     response = requests.get(
         f"{KYTOS_API}/topology/v3/interfaces/tag_ranges"
     )
     assert response.ok, response.text
-    return {i: d["available_tags"] for i, d in response.json().items()}
+    return {
+        i: d["available_tags"] for i, d in response.json().items()
+        if not i.endswith(f":{OFPP_LOCAL}")
+    }
 
 
 def delete_evc(evc_id: str, wait: int = 10) -> None:
@@ -148,8 +156,8 @@ class TestE2EMefEline:
         self.net.config_all_links_up()
         self.net.restart_kytos_clean()
         self.net.wait_kytos_links(status="UP")
-        # let pending events drain so the tests' available_tags baseline
-        # isn't taken before of_lldp reserves its VLAN on every interface
+        # let pending events drain before the tests take their
+        # available_tags baseline
         self.net.wait_kytos_buff_low_usage(period=1, usage_limit=5)
 
     @classmethod
