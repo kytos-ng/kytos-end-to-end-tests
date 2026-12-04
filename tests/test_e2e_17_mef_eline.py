@@ -11,6 +11,58 @@ from .helpers import NetworkTest
 CONTROLLER = "127.0.0.1"
 KYTOS_API = "http://%s:8181/api/kytos" % CONTROLLER
 
+
+def wait_for(check, timeout=30, interval=0.5):
+    """Retry check() until it stops failing an assert; return its result.
+
+    On timeout, re-raise the last AssertionError so the failure message
+    shows the state that was never reached."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return check()
+        except AssertionError:
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(interval)
+
+
+def assert_evc(evc_id, **expected):
+    """Get the EVC and assert each field's truthiness; return the EVC."""
+    response = requests.get(KYTOS_API + "/mef_eline/v2/evc/" + evc_id)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    for field, value in expected.items():
+        assert bool(data[field]) is value, \
+            f"EVC {field}={data[field]!r}, expected {value}"
+    return data
+
+
+def assert_installed_flows(evc_id, present):
+    """Assert whether the EVC has installed flows in flow_manager."""
+    cookie = int(f"0xaa{evc_id}", 16)
+    stored_flows = f'{KYTOS_API}/flow_manager/v2/stored_flows/?cookie_range={cookie}&cookie_range={cookie}&state=installed'
+    response = requests.get(stored_flows)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert bool(data) is present, f"installed flows: {data}"
+
+
+def assert_tags_released(vlan_allocations):
+    """Assert every s_vlan in vlan_allocations is available again."""
+    api_url = f"{KYTOS_API}/topology/v3/interfaces/tag_ranges"
+    response = requests.get(api_url)
+    assert response.ok, response.text
+    data = response.json()
+    for interface, reserved_tags in vlan_allocations.items():
+        available_tags = data[interface]["available_tags"]
+        for reserved_tag in reserved_tags:
+            assert any(
+                reserved_tag["value"] >= range_start and reserved_tag["value"] <= range_end
+                for (range_start, range_end) in available_tags[reserved_tag["tag_type"]]
+            ), f"Vlan tag {reserved_tag} on interface {interface}, not released. Available tags: {available_tags}"
+
+
 class LinkID(str):
     """Link Identifier"""
 
@@ -52,13 +104,22 @@ class TestE2EMefEline:
     def teardown_class(cls):
         cls.net.stop()
 
+    def _links_down(self, *pairs):
+        """Bring links down and wait until topology and pathfinder see it."""
+        for a, b in pairs:
+            self.net.net.configLinkStatus(a, b, "down")
+        for a, b in pairs:
+            self.net.wait_kytos_links(a, b, status="DOWN")
+        # pathfinder only updates its graph on kytos/topology.updated
+        self.net.wait_kytos_buff_low_usage(period=1)
+
     def test_001_link_down(self):
         """Test link down behaviour."""
 
-        self.net.net.configLinkStatus("s1", "s6", "down")
-        self.net.net.configLinkStatus("s5", "s6", "down")
-
-        time.sleep(5)
+        self._links_down(
+            ("s1", "s6"),
+            ("s5", "s6"),
+        )
 
         payload = {
             "name": "Link Down Test 001",
@@ -72,16 +133,10 @@ class TestE2EMefEline:
         assert response.status_code == 201, response.text
 
         data = response.json()
-        evc_id =  data["circuit_id"]
+        evc_id = data["circuit_id"]
 
-        time.sleep(10)
-
-        api_url = KYTOS_API + "/mef_eline/v2/evc/"
-        response = requests.get(api_url + evc_id)
-        data = response.json()
-
-        assert data["current_path"]
-        assert data["failover_path"]
+        data = wait_for(lambda: assert_evc(
+            evc_id, current_path=True, failover_path=True))
 
         # Collect service vlans
 
@@ -102,47 +157,22 @@ class TestE2EMefEline:
 
         self.net.net.configLinkStatus("s1", "s2", "down")
 
-        time.sleep(10)
-
-        # EVC should be enabled but not active
-
-        api_url = KYTOS_API + "/mef_eline/v2/evc/"
-        response = requests.get(api_url + evc_id)
-        data = response.json()
-
-        assert data["enabled"]
-        assert not data["active"]
-
-        assert not data["current_path"]
-        assert not data["failover_path"]
+        wait_for(lambda: assert_evc(
+            evc_id, enabled=True, active=False,
+            current_path=False, failover_path=False))
 
         # Check that all the s_vlans have been freed
-
-        api_url = f"{KYTOS_API}/topology/v3/interfaces/tag_ranges"
-
-        response = requests.get(api_url)
-
-        assert response.ok, response.text
-
-        data = response.json()
-
-        for interface, reserved_tags in vlan_allocations.items():
-            available_tags = data[interface]["available_tags"]
-            for reserved_tag in reserved_tags:
-                assert any(
-                    reserved_tag["value"] >= range_start and reserved_tag["value"] <= range_end
-                    for (range_start, range_end) in available_tags[reserved_tag["tag_type"]]
-                ), f"Vlan tag {reserved_tag} on interface {interface}, not released. Available tags: {available_tags}"
+        wait_for(lambda: assert_tags_released(vlan_allocations))
 
 
     def test_002_link_down(self):
         """Test link down behaviour on current_path."""
 
-        self.net.net.configLinkStatus("s1", "s6", "down")
-        self.net.net.configLinkStatus("s3", "s6", "down")
-        self.net.net.configLinkStatus("s5", "s6", "down")
-
-        time.sleep(5)
+        self._links_down(
+            ("s1", "s6"),
+            ("s3", "s6"),
+            ("s5", "s6"),
+        )
 
         payload = {
             "name": "Link Down Test 002",
@@ -156,16 +186,10 @@ class TestE2EMefEline:
         assert response.status_code == 201, response.text
 
         data = response.json()
-        evc_id =  data["circuit_id"]
+        evc_id = data["circuit_id"]
 
-        time.sleep(10)
-
-        api_url = KYTOS_API + "/mef_eline/v2/evc/"
-        response = requests.get(api_url + evc_id)
-        data = response.json()
-
-        assert data["current_path"]
-        assert data["failover_path"]
+        data = wait_for(lambda: assert_evc(
+            evc_id, current_path=True, failover_path=True))
 
         # Collect service vlans
 
@@ -184,46 +208,21 @@ class TestE2EMefEline:
         else:
             self.net.net.configLinkStatus("s2", "s6", "down")
         
-        time.sleep(10)
-
-        # EVC should be enabled but not active
-
-        api_url = KYTOS_API + "/mef_eline/v2/evc/"
-        response = requests.get(api_url + evc_id)
-        data = response.json()
-
-        assert data["enabled"]
-        assert data["active"]
-
-        assert data["current_path"]
-        assert not data["failover_path"]
+        wait_for(lambda: assert_evc(
+            evc_id, enabled=True, active=True,
+            current_path=True, failover_path=False))
 
         # Check that all the s_vlans have been freed
-
-        api_url = f"{KYTOS_API}/topology/v3/interfaces/tag_ranges"
-
-        response = requests.get(api_url)
-
-        assert response.ok, response.text
-
-        data = response.json()
-
-        for interface, reserved_tags in vlan_allocations.items():
-            available_tags = data[interface]["available_tags"]
-            for reserved_tag in reserved_tags:
-                assert any(
-                    reserved_tag["value"] >= range_start and reserved_tag["value"] <= range_end
-                    for (range_start, range_end) in available_tags[reserved_tag["tag_type"]]
-                ), f"Vlan tag {reserved_tag} on interface {interface}, not released. Available tags: {available_tags}"
+        wait_for(lambda: assert_tags_released(vlan_allocations))
 
     def test_003_link_down(self):
         """Test link down behaviour on failover_path."""
 
-        self.net.net.configLinkStatus("s1", "s6", "down")
-        self.net.net.configLinkStatus("s3", "s6", "down")
-        self.net.net.configLinkStatus("s5", "s6", "down")
-
-        time.sleep(5)
+        self._links_down(
+            ("s1", "s6"),
+            ("s3", "s6"),
+            ("s5", "s6"),
+        )
 
         payload = {
             "name": "Link Down Test 003",
@@ -237,16 +236,10 @@ class TestE2EMefEline:
         assert response.status_code == 201, response.text
 
         data = response.json()
-        evc_id =  data["circuit_id"]
+        evc_id = data["circuit_id"]
 
-        time.sleep(10)
-
-        api_url = KYTOS_API + "/mef_eline/v2/evc/"
-        response = requests.get(api_url + evc_id)
-        data = response.json()
-
-        assert data["current_path"]
-        assert data["failover_path"]
+        data = wait_for(lambda: assert_evc(
+            evc_id, current_path=True, failover_path=True))
 
         # Collect service vlans
 
@@ -265,46 +258,21 @@ class TestE2EMefEline:
         else:
             self.net.net.configLinkStatus("s2", "s6", "down")
         
-        time.sleep(10)
-
-        # EVC should be enabled but not active
-
-        api_url = KYTOS_API + "/mef_eline/v2/evc/"
-        response = requests.get(api_url + evc_id)
-        data = response.json()
-
-        assert data["enabled"]
-        assert data["active"]
-
-        assert data["current_path"]
-        assert not data["failover_path"]
+        wait_for(lambda: assert_evc(
+            evc_id, enabled=True, active=True,
+            current_path=True, failover_path=False))
 
         # Check that all the s_vlans have been freed
-
-        api_url = f"{KYTOS_API}/topology/v3/interfaces/tag_ranges"
-
-        response = requests.get(api_url)
-
-        assert response.ok, response.text
-
-        data = response.json()
-
-        for interface, reserved_tags in vlan_allocations.items():
-            available_tags = data[interface]["available_tags"]
-            for reserved_tag in reserved_tags:
-                assert any(
-                    reserved_tag["value"] >= range_start and reserved_tag["value"] <= range_end
-                    for (range_start, range_end) in available_tags[reserved_tag["tag_type"]]
-                ), f"Vlan tag {reserved_tag} on interface {interface}, not released. Available tags: {available_tags}"
+        wait_for(lambda: assert_tags_released(vlan_allocations))
 
     def test_004_link_down(self):
         """Test multiple simultaneous link down behaviour."""
 
-        self.net.net.configLinkStatus("s1", "s6", "down")
-        self.net.net.configLinkStatus("s3", "s6", "down")
-        self.net.net.configLinkStatus("s5", "s6", "down")
-
-        time.sleep(5)
+        self._links_down(
+            ("s1", "s6"),
+            ("s3", "s6"),
+            ("s5", "s6"),
+        )
 
         payload = {
             "name": "Link Down Test 004",
@@ -318,16 +286,10 @@ class TestE2EMefEline:
         assert response.status_code == 201, response.text
 
         data = response.json()
-        evc_id =  data["circuit_id"]
+        evc_id = data["circuit_id"]
 
-        time.sleep(10)
-
-        api_url = KYTOS_API + "/mef_eline/v2/evc/"
-        response = requests.get(api_url + evc_id)
-        data = response.json()
-
-        assert data["current_path"]
-        assert data["failover_path"]
+        data = wait_for(lambda: assert_evc(
+            evc_id, current_path=True, failover_path=True))
 
         # Collect service vlans
 
@@ -349,37 +311,12 @@ class TestE2EMefEline:
         self.net.net.configLinkStatus("s2", "s3", "down")
         self.net.net.configLinkStatus("s2", "s6", "down")
 
-        time.sleep(10)
-
-        # EVC should be enabled but not active
-
-        api_url = KYTOS_API + "/mef_eline/v2/evc/"
-        response = requests.get(api_url + evc_id)
-        data = response.json()
-
-        assert data["enabled"]
-        assert not data["active"]
-
-        assert not data["current_path"]
-        assert not data["failover_path"]
+        wait_for(lambda: assert_evc(
+            evc_id, enabled=True, active=False,
+            current_path=False, failover_path=False))
 
         # Check that all the s_vlans have been freed
-
-        api_url = f"{KYTOS_API}/topology/v3/interfaces/tag_ranges"
-
-        response = requests.get(api_url)
-
-        assert response.ok, response.text
-
-        data = response.json()
-
-        for interface, reserved_tags in vlan_allocations.items():
-            available_tags = data[interface]["available_tags"]
-            for reserved_tag in reserved_tags:
-                assert any(
-                    reserved_tag["value"] >= range_start and reserved_tag["value"] <= range_end
-                    for (range_start, range_end) in available_tags[reserved_tag["tag_type"]]
-                ), f"Vlan tag {reserved_tag} on interface {interface}, not released. Available tags: {available_tags}"
+        wait_for(lambda: assert_tags_released(vlan_allocations))
 
 
     def test_005_link_down_current_path_failover_path(self):
@@ -387,11 +324,11 @@ class TestE2EMefEline:
 
         # Initially, set down links to force that EVC paths
         # will end up with shared links
-        self.net.net.configLinkStatus("s3", "s6", "down")
-        self.net.net.configLinkStatus("s4", "s6", "down")
-        self.net.net.configLinkStatus("s5", "s6", "down")
-
-        time.sleep(5)
+        self._links_down(
+            ("s3", "s6"),
+            ("s4", "s6"),
+            ("s5", "s6"),
+        )
 
         payload = {
             "name": "Link Down Test",
@@ -406,16 +343,10 @@ class TestE2EMefEline:
         assert response.status_code == 201, response.text
 
         data = response.json()
-        evc_id =  data["circuit_id"]
+        evc_id = data["circuit_id"]
 
-        time.sleep(10)
-
-        api_url = KYTOS_API + "/mef_eline/v2/evc/"
-        response = requests.get(api_url + evc_id)
-        data = response.json()
-
-        assert data["current_path"]
-        assert data["failover_path"]
+        data = wait_for(lambda: assert_evc(
+            evc_id, current_path=True, failover_path=True))
 
         # s4-eth3 and s5-eth2
         shared_link = "0b814adbd3b05669482ca479280787e55be5c155780f8a780423fa9e67e3a848"
@@ -426,34 +357,14 @@ class TestE2EMefEline:
         link_ids = {link["id"] for link in data["failover_path"]}
         assert shared_link in link_ids
 
-        cookie = int(f"0xaa{evc_id}", 16)
-
-        stored_flows = f'{KYTOS_API}/flow_manager/v2/stored_flows/?cookie_range={cookie}&cookie_range={cookie}&state=installed'
-        response = requests.get(stored_flows)
-        assert response.status_code == 200, response.text
-        data = response.json()
-        assert data
+        wait_for(lambda: assert_installed_flows(evc_id, present=True))
 
         # Shut down a shared link that is expected to cause an EVC undeploy
         self.net.net.configLinkStatus("s4", "s5", "down")
 
-        time.sleep(10)
-
-        # EVC should be enabled but not active
-
-        api_url = KYTOS_API + "/mef_eline/v2/evc/"
-        response = requests.get(api_url + evc_id)
-        data = response.json()
-
-        assert data["enabled"]
-        assert not data["active"]
-        assert not data["current_path"]
-        assert not data["failover_path"]
+        wait_for(lambda: assert_evc(
+            evc_id, enabled=True, active=False,
+            current_path=False, failover_path=False))
 
         # Check that all related flows have been removed
-
-        stored_flows = f'{KYTOS_API}/flow_manager/v2/stored_flows/?cookie_range={cookie}&cookie_range={cookie}&state=installed'
-        response = requests.get(stored_flows)
-        assert response.status_code == 200, response.text
-        data = response.json()
-        assert not data
+        wait_for(lambda: assert_installed_flows(evc_id, present=False))
