@@ -83,9 +83,9 @@ class _TelemetryINTApiBase(INTHelper):
         cls.switches = [cls.net.net.get(f"s{i}") for i in range(1, 7)]
         cls.net.config_all_links_up()
         cls.net.restart_kytos_clean()
-        cls.wait_nni_links_up(cls.net)
+        # wait_nni_links_up() needs an instance: it reads the topo_api property
+        cls().wait_nni_links_up(cls.net)
         cls.net.wait_kytos_buff_low_usage(period=1, usage_limit=5)
-
 
     def create_evc(self, vlan_id, uni_a=UNI_A1, uni_z=UNI_Z1, **kwargs):
         """Create a dynamic EVPL and wait for it to be fully provisioned.
