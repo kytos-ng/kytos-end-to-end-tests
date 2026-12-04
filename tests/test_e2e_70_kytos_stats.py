@@ -16,6 +16,28 @@ class TestE2EKytosStats:
         self.net.restart_kytos_clean()
         self.net.wait_kytos_links(status="UP")
         self.net.wait_kytos_buff_low_usage(period=1)
+        self.wait_flow_stats()
+
+    def wait_flow_stats(self, timeout=30):
+        """Wait until kytos_stats has flow stats for every switch: the first
+        stats round can reach some switches only after the links are up."""
+        dpids = set()
+        for sw in self.net.net.switches:
+            dpid = "{:016x}".format(int(sw.dpid, 16))
+            dpids.add(":".join(dpid[i:i+2] for i in range(0, 16, 2)))
+        deadline = time.monotonic() + timeout
+        missing = dpids
+        while time.monotonic() < deadline:
+            try:
+                response = requests.get(KYTOS_STATS + '/flow/stats', timeout=3)
+                if response.ok:
+                    missing = dpids - set(response.json())
+                    if not missing:
+                        return
+            except requests.RequestException:
+                pass
+            time.sleep(0.5)
+        raise TimeoutError(f"no flow stats after {timeout}s for {sorted(missing)}")
 
     @classmethod
     def setup_class(cls):

@@ -148,7 +148,9 @@ class TestE2EMefEline:
         self.net.config_all_links_up()
         self.net.restart_kytos_clean()
         self.net.wait_kytos_links(status="UP")
-        self.net.wait_kytos_buff_low_usage(period=1)
+        # let pending events drain so the tests' available_tags baseline
+        # isn't taken before of_lldp reserves its VLAN on every interface
+        self.net.wait_kytos_buff_low_usage(period=1, usage_limit=5)
 
     @classmethod
     def setup_class(cls):
