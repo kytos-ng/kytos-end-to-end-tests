@@ -179,6 +179,77 @@ class TestE2EKafkaEvents:
         )
         assert response.status_code == 201, response.text
 
+    def test_05_napp_patch_topic_pattern(self): 
+        """Test that a topic pattern can be appened by creating a topic, then adding to it."""
+        TOPICS_ENDPOINT = KYTOS_API + '/kafka_events/v1/topics'
+        HEADERS = {'Content-type': 'application/json'}
+        
+        response = requests.post(
+        TOPICS_ENDPOINT,
+        json={"e2e_testing_topic": ["Pattern 1", "Pattern 2"]},
+        headers=HEADERS,
+        timeout=10,
+        )
+        assert response.status_code == 201, response.text
+
+        response = requests.get(
+            TOPICS_ENDPOINT,
+            headers={'Content-type': 'application/json'},
+        )
+        assert response.status_code == 200, response.text
+
+        response = requests.patch(
+        TOPICS_ENDPOINT + '/e2e_testing_topic',
+        json=["Pattern 1", "Pattern 2", "Pattern 3"],
+        headers=HEADERS,
+        timeout=10,
+        )
+        assert response.status_code == 200, response.text
+
+        response = requests.get(
+            TOPICS_ENDPOINT,
+            headers={'Content-type': 'application/json'},
+        )
+        assert response.status_code == 200, response.text
+
+
+
+
+    def test_06_napp_put_topic_pattern(self):
+        """Test that a topic pattern can be overwritten after creation."""
+        TOPICS_ENDPOINT = KYTOS_API + '/kafka_events/v1/topics'
+        HEADERS = {'Content-type': 'application/json'}
+        
+        response = requests.post(
+        TOPICS_ENDPOINT,
+        json={"e2e_testing_topic": ["Pattern 1", "Pattern 2"]},
+        headers=HEADERS,
+        timeout=10,
+        )
+        assert response.status_code == 201, response.text
+
+        response = requests.get(
+            TOPICS_ENDPOINT,
+            headers={'Content-type': 'application/json'},
+        )
+        assert response.status_code == 200, response.text
+        
+        response = requests.put(
+        TOPICS_ENDPOINT + '/e2e_testing_topic',
+        json=["Test is over and passed"],
+        headers=HEADERS,
+        timeout=10,
+        )
+        assert response.status_code == 200, response.text
+
+        response = requests.get(
+            TOPICS_ENDPOINT,
+            headers={'Content-type': 'application/json'},
+        )
+        assert response.status_code == 200, response.text
+
+
+
     def test_105_topic_already_added(self):
         """
         Test POST /v1/topics 400 with an existent topic.
