@@ -3,8 +3,9 @@ import time
 import pytest
 
 from tests.helpers import NetworkTest
-from tests.security_helpers import (MaintenanceWindows, assert_controller_running,
-                                    fuzz_settings, load_napp_schema, run_case)
+from tests.security_helpers import (MaintenanceWindows,
+                                    assert_controller_running, fuzz_settings,
+                                    load_napp_schema, run_case)
 
 CONTROLLER = '127.0.0.1'
 KYTOS_API = 'http://%s:8181/api/kytos' % CONTROLLER
@@ -13,15 +14,16 @@ KYTOS_API = 'http://%s:8181/api/kytos' % CONTROLLER
 class TestE2EMaintenanceFuzz:
     """FUZZ-05: fuzz every maintenance endpoint from the NApp's openapi.yml.
 
-    Responses must never be a 5xx or leak internals, and the controller must
-    keep running. A random ``{mw_id}`` only reaches "not found", so each
-    request with one is also sent to a pending window and to a running window
+    Responses must never be a 5xx, and the controller must keep running. A
+    random ``{mw_id}`` only reaches "not found", so each request with one is
+    also sent to a pending window and to a running window
     (not for ``/end``, which would finish it). A window that a request
     changed is replaced, so every request starts from the same state.
     """
 
     net = None
-    schema = load_napp_schema("maintenance", base_url=f"{KYTOS_API}/maintenance")
+    schema = load_napp_schema("maintenance",
+                              base_url=f"{KYTOS_API}/maintenance")
     extend = r"/\{mw_id\}/extend$"
     extend_xfail = (
         "Extending by a duration the spec allows but datetime cannot hold "
@@ -56,7 +58,9 @@ class TestE2EMaintenanceFuzz:
     @classmethod
     def snapshot(cls, mw_id):
         window = MaintenanceWindows.get(mw_id)
-        return {key: window.get(key) for key in cls.seed_fields} if window else None
+        if not window:
+            return None
+        return {key: window.get(key) for key in cls.seed_fields}
 
     @classmethod
     def seed(cls, kind):
@@ -81,7 +85,9 @@ class TestE2EMaintenanceFuzz:
         run_case(case)
         if "mw_id" not in (case.path_parameters or {}):
             return
-        kinds = ["pending"] if case.path.endswith("/end") else ["pending", "running"]
+        kinds = ["pending", "running"]
+        if case.path.endswith("/end"):
+            kinds = ["pending"]
         for kind in kinds:
             variant = case.partial_deepcopy()
             variant.path_parameters = {**case.path_parameters,

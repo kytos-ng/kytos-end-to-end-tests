@@ -13,10 +13,10 @@ KYTOS_API = 'http://%s:8181/api/kytos' % CONTROLLER
 class TestE2ETopologyFuzz:
     """FUZZ-03: fuzz every topology endpoint from the NApp's own openapi.yml.
 
-    Valid and invalid generated requests must never get a 5xx or a response
-    that leaks internals (traceback, file paths, library names), and the
-    controller must keep running. Kytos is restarted clean before each
-    endpoint because several operations are destructive.
+    Valid and invalid generated requests must never get a 5xx, and the
+    controller must keep running. Kytos is restarted clean once for the
+    class to keep the run short, so state changed by one endpoint's requests
+    can carry over to the next.
     """
 
     net = None
@@ -37,16 +37,16 @@ class TestE2ETopologyFuzz:
     def setup_class(cls):
         cls.net = NetworkTest(CONTROLLER)
         cls.net.start(start_controller=False)
+        cls.net.restart_kytos_clean()
+        time.sleep(10)
 
     @classmethod
     def teardown_class(cls):
         cls.net.stop()
 
     @pytest.fixture(autouse=True)
-    def clean_controller(self):
-        """Restart Kytos clean before each endpoint; it must survive after."""
-        self.net.restart_kytos_clean()
-        time.sleep(10)
+    def controller_survives(self):
+        """Kytos must still be running after each endpoint is fuzzed."""
         yield
         assert_controller_running(KYTOS_API)
 

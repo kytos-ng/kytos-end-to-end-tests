@@ -13,8 +13,8 @@ KYTOS_API = 'http://%s:8181/api/kytos' % CONTROLLER
 class TestE2EPathfinderFuzz:
     """FUZZ-07: fuzz POST /api/kytos/pathfinder/v3/ from its openapi.yml.
 
-    Valid and invalid generated requests must never get a 5xx or a response
-    that leaks internals, and the controller must keep running.
+    Valid and invalid generated requests must never get a 5xx, and the
+    controller must keep running.
     """
 
     net = None

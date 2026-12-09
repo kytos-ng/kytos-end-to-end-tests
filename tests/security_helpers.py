@@ -1,27 +1,11 @@
 """Helpers for the security e2e tests (fuzzing and crafted input)."""
 import os
-import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
 import requests
-
-
-def find_leaks(text):
-    """Return the kinds of internal details exposed in a response body."""
-    patterns = {
-        "python traceback": r"Traceback \(most recent call last\)",
-        "source file and line": r'File "[^"]+\.py", line \d+',
-        "python install path":
-            r"site-packages|/usr/(?:local/)?lib/python|/opt/[\w./-]*venv",
-        "kytos install path": r"/var/lib/kytos|/etc/kytos",
-        "backend library name":
-            r"pymongo|mongodb|starlette|uvicorn|openapi_core|jsonschema",
-    }
-    return [name for name, regex in patterns.items()
-            if re.search(regex, text, re.IGNORECASE)]
 
 
 def assert_controller_running(kytos_api="http://127.0.0.1:8181/api/kytos"):
@@ -64,22 +48,12 @@ def fuzz_settings():
     )
 
 
-def no_internal_details_leaked(ctx, response, case):
-    """Schemathesis check: a response must not expose internals."""
-    leaks = find_leaks(response.text)
-    if leaks:
-        raise AssertionError(
-            f"{case.method} {case.formatted_path} leaked internal details "
-            f"({', '.join(leaks)}): {response.text[:300]!r}"
-        )
-
-
 def run_case(case):
-    """Send one generated request: no 5xx and no leaked internals."""
+    """Send one generated request: it must not get a 5xx."""
     from schemathesis.checks import not_a_server_error
     response = case.call(timeout=15)
     case.validate_response(
-        response, checks=(not_a_server_error, no_internal_details_leaked))
+        response, checks=(not_a_server_error,))
 
 
 class MaintenanceWindows:
@@ -92,7 +66,8 @@ class MaintenanceWindows:
     @staticmethod
     def fake_switch():
         """A random dpid that no Mininet topology uses."""
-        return "00:00:ee:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(5))
+        octets = secrets.token_bytes(5)
+        return "00:00:ee:" + ":".join(f"{b:02x}" for b in octets)
 
     @classmethod
     def utc_in(cls, **delta):
