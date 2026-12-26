@@ -1182,7 +1182,7 @@ class INTHelper:
             link_id = net.create_link_id(link)
             data = links.get(link_id, {})
             endpoints = []
-            for key in ("endpoint_a", "endpoint_z"):
+            for key in ("endpoint_a", "endpoint_b"):
                 intf = data.get(key, {})
                 endpoints.append(
                     f"{intf.get('id')}(enabled={intf.get('enabled')},"
