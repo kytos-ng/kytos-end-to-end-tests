@@ -141,9 +141,7 @@ class TestE2ETelemetryINTApi(INTHelper):
         self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=self.BACKUP)
         response = self.int_enable([evc_id])
         assert response.status_code == 201, response.text
-        self.assert_telemetry_metadata(
-            evc_id, True, status="UP", status_reason=[], timeout=90
-        )
+        self.wait_int_enabled_up(evc_id)
         self.assert_int_flows_match_expected(evc_id, self.switches)
         return evc_id
 
@@ -179,7 +177,7 @@ class TestE2ETelemetryINTApi(INTHelper):
 
         response = self.int_enable([evc_id], force=True)
         assert response.status_code == 201, response.text
-        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        self.wait_int_enabled_up(evc_id)
         self.assert_int_consistent(evc_id)
         self.assert_int_flows_match_expected(evc_id, self.switches)
 
@@ -226,10 +224,9 @@ class TestE2ETelemetryINTApi(INTHelper):
         evc_id = self.create_evc(310)
         response = self.int_enable([evc_id], proxy_port_enabled=False)
         assert response.status_code == 201, response.text
-        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
-        self.assert_proxy_port_enabled(evc_id, False)
         # the enable's flow mods must land first, else the redeploy races them
-        self.wait_int_ready(evc_id)
+        self.wait_int_enabled_up(evc_id)
+        self.assert_proxy_port_enabled(evc_id, False)
 
         response = self.int_redeploy([evc_id])
         assert response.status_code == 201, response.text
@@ -260,7 +257,7 @@ class TestE2ETelemetryINTApi(INTHelper):
         response = self.int_enable([evc_id], proxy_port_enabled=False)
         assert response.status_code == 201, response.text
 
-        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        self.wait_int_enabled_up(evc_id)
         self.assert_proxy_port_enabled(evc_id, False)
         self.assert_int_consistent(evc_id)
         self.assert_int_flows_match_expected(evc_id, self.switches)
@@ -276,7 +273,7 @@ class TestE2ETelemetryINTApi(INTHelper):
         assert response.status_code == 201, response.text
         assert sorted(response.json()) == sorted(evc_ids), response.text
         for evc_id in evc_ids:
-            self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+            self.wait_int_enabled_up(evc_id)
             self.assert_int_consistent(evc_id)
         assert sorted(self.int_list_evcs()) == sorted(evc_ids)
 
@@ -284,7 +281,7 @@ class TestE2ETelemetryINTApi(INTHelper):
         response = self.int_enable([])
         assert response.status_code == 201, response.text
         assert response.json() == [extra], response.text
-        self.assert_telemetry_metadata(extra, True, status="UP", status_reason=[])
+        self.wait_int_enabled_up(extra)
 
         response = self.int_enable([])
         assert response.status_code == 200, response.text
@@ -1222,7 +1219,7 @@ class TestE2ETelemetryINTApi(INTHelper):
             response = self.int_enable([evc_id], proxy_port_enabled=False)
             assert response.status_code == 201, response.text
 
-            self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+            self.wait_int_enabled_up(evc_id)
             self.assert_proxy_port_enabled(evc_id, False)
             self.assert_int_consistent(evc_id)
             self.assert_int_flows_match_expected(evc_id, self.switches)

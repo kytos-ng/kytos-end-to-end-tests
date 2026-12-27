@@ -13,8 +13,14 @@ A single static EVC only has flows on the UNI switches
 standby, so a dual static EVC also has its flows (``STATIC_DUAL_FLOWS``), and a
 swap only moves the UNI ingress and INT source. On a full failure only the UNI
 ingress and INT source are removed (``STATIC_*_INACTIVE_FLOWS``).
+
+With ``dynamic_backup_path`` too, a single static EVC pre-installs a dynamic
+``failover_path`` (``BACKUP``) while on primary (``STATIC_DYNAMIC_FLOWS``), and a
+dual static one cold-computes an escape once both statics are down, keeping
+them installed (``STATIC_DUAL_ESCAPE_FLOWS``).
 """
 
+import json
 import os
 import time
 from pathlib import Path
@@ -89,6 +95,19 @@ class TestE2ETelemtryINT(INTHelper):
         "s4": FlowCounts(mef=0, int=0),
         "s5": FlowCounts(mef=2, int=4),
         "s6": FlowCounts(mef=2, int=6),
+    }
+    # single static + dynamic on primary or on its failover, the same shape as
+    # dual static, the dynamic failover_path being BACKUP
+    STATIC_DYNAMIC_FLOWS = STATIC_DUAL_FLOWS
+    # dual static + dynamic on the THIRD escape, both statics kept installed,
+    # so a UNI switch has the UNI ingress plus one NNI ingress per path
+    STATIC_DUAL_ESCAPE_FLOWS = {
+        "s1": FlowCounts(mef=4, int=12),
+        "s2": FlowCounts(mef=2, int=4),
+        "s3": FlowCounts(mef=0, int=0),
+        "s4": FlowCounts(mef=0, int=0),
+        "s5": FlowCounts(mef=2, int=4),
+        "s6": FlowCounts(mef=4, int=12),
     }
     # INT flows on a UNI switch, by table. Each mef_eline flow there becomes two
     # table 0 flows (TCP and UDP) plus one table X flow, so the totals only depend
@@ -180,37 +199,12 @@ class TestE2ETelemtryINT(INTHelper):
         ]
 
     def enable_int_and_wait_up(self, evc_id):
-        """Enable INT on an EVC and wait for its telemetry to report UP.
-
-        When the pipeline rejects an INT flow mod, flow_manager emits
-        ``flow.error`` and telemetry_int disables INT with
-        ``status_reason: ["ofpt_error"]``, which fails fast here.
-        """
+        """Enable INT on an EVC and wait for it to come UP without errors
+        (``wait_int_enabled_up``)."""
         self.wait_evc_failover_ready(evc_id)
         response = self.int_enable([evc_id])
         assert response.status_code == 201, response.text
-
-        # UP is written concurrently with the flow mods, so it isn't enough
-        deadline = time.time() + 90
-        telemetry = {}
-        while time.time() < deadline:
-            telemetry = self.get_evc_telemetry(evc_id)
-            reasons = telemetry.get("status_reason", [])
-            if "ofpt_error" in reasons:
-                break
-            if (
-                telemetry.get("enabled")
-                and telemetry.get("status") == "UP"
-                and self.int_ready(evc_id)
-            ):
-                assert reasons == [], telemetry
-                return telemetry
-            time.sleep(2)
-
-        raise AssertionError(
-            f"EVC {evc_id} INT did not come UP: {telemetry}\n"
-            f"{self.dump_evc_state(evc_id)}"
-        )
+        return self.wait_int_enabled_up(evc_id)
 
     def on_teardown(self, host, cmd):
         """Run ``cmd`` on ``host`` in ``teardown_method``."""
@@ -423,7 +417,7 @@ class TestE2ETelemtryINT(INTHelper):
         # enable INT
         response = self.int_enable([evc_id])
         assert response.status_code == 201, response.text
-        self.wait_int_ready(evc_id)
+        self.wait_int_enabled_up(evc_id)
 
         self.assert_traffic(
             h1,
@@ -1720,4 +1714,540 @@ class TestE2ETelemtryINT(INTHelper):
 
         self.assert_int_trace_matches_control(
             self.DPID_S1, 2, None, [self.DPID_S1, self.DPID_S5, self.DPID_S6]
+        )
+
+    def test_165_converge_static_dynamic_failover(self):
+        """Single static + dynamic: INT on the pre-installed failover_path while
+        on the static primary, an ingress swap onto it, and a revert to primary
+        keeping it as the failover_path, ending with every flow as it was."""
+        evc_id = self.create_static_evc(165, self.PRIMARY, dynamic=True)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=self.BACKUP)
+        self.evc_flows_settled(evc_id)
+        self.validate_switch_flows(evc_id, self.mef_only(self.STATIC_DYNAMIC_FLOWS))
+
+        self.enable_int_and_wait_up(evc_id)
+
+        # the failover gets its INT sink and hop flows, the source stays on
+        # primary
+        self.validate_switch_flows(evc_id, self.STATIC_DYNAMIC_FLOWS)
+        self.assert_int_flows_match_expected(evc_id, self.switches)
+        self.assert_int_flow_actions(
+            evc_id, [self.DPID_S1, self.DPID_S6], hop_dpids=[self.DPID_S5]
+        )
+        self.assert_int_consistent(evc_id)
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {7}, self.DPID_S6: {7}})
+        for switch in (self.switches[0], self.switches[5]):
+            by_table = self.count_evc_flows_by_table(switch, evc_id)
+            assert by_table == self.EVPL_DUAL_STATIC_TABLES, f"{switch.name}: {by_table}"
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 165, [self.DPID_S1, self.DPID_S6]
+        )
+        mef_before = self.flow_keys(self.mef_cookie_prefix, evc_id)
+        int_before = self.flow_keys(self.int_cookie_prefix, evc_id)
+
+        # swap onto the failover, primary kept installed, no new failover
+        self.down_link("s1", "s6")
+        self.wait_evc_paths(evc_id, current=self.BACKUP, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {5}, self.DPID_S6: {8}})
+        self.evc_flows_settled(evc_id)
+
+        self.validate_switch_flows(evc_id, self.STATIC_DYNAMIC_FLOWS)
+        self.assert_only_uni_ingress_moved(
+            evc_id, mef_before, self.flow_keys(self.mef_cookie_prefix, evc_id)
+        )
+        self.assert_only_uni_ingress_moved(
+            evc_id, int_before, self.flow_keys(self.int_cookie_prefix, evc_id)
+        )
+        self.assert_int_flows_match_expected(evc_id, self.switches)
+        self.assert_int_flow_actions(
+            evc_id, [self.DPID_S1, self.DPID_S6], hop_dpids=[self.DPID_S5]
+        )
+        self.assert_int_consistent(evc_id)
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 165, [self.DPID_S1, self.DPID_S5, self.DPID_S6]
+        )
+        self.assert_int_trace_matches_control(
+            self.DPID_S6, 1, 165, [self.DPID_S6, self.DPID_S5, self.DPID_S1]
+        )
+
+        # revert to primary, the dynamic is kept as the failover_path
+        self.up_link("s1", "s6")
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=self.BACKUP)
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {7}, self.DPID_S6: {7}})
+        self.evc_flows_settled(evc_id)
+
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        assert self.flow_keys(self.mef_cookie_prefix, evc_id) == mef_before
+        assert self.flow_keys(self.int_cookie_prefix, evc_id) == int_before
+        self.validate_switch_flows(evc_id, self.STATIC_DYNAMIC_FLOWS)
+        self.assert_int_consistent(evc_id)
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 165, [self.DPID_S1, self.DPID_S6]
+        )
+
+    def test_170_converge_static_dual_dynamic_escape(self):
+        """Dual static + dynamic: both statics down cold-computes an escape with
+        INT on it, the backup recovering keeps it (non-revertive), and primary
+        recovering reverts and frees it, ending with every flow as it was.
+
+        s1--s5 is the backup link taken down, rather than s5--s6, so that s1
+        only has s1--s2 left and the escape is deterministically ``THIRD``.
+        """
+        evc_id = self.create_static_int_evc(
+            170, self.PRIMARY, self.BACKUP, dynamic=True
+        )
+        # a dual static + dynamic EVC holds no standing failover_path
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.validate_switch_flows(evc_id, self.STATIC_DUAL_FLOWS)
+        self.assert_int_consistent(evc_id)
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {7}, self.DPID_S6: {7}})
+        mef_before = self.flow_keys(self.mef_cookie_prefix, evc_id)
+        int_before = self.flow_keys(self.int_cookie_prefix, evc_id)
+
+        self.down_link("s1", "s6")
+        self.wait_evc_paths(evc_id, current=self.BACKUP, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {5}, self.DPID_S6: {8}})
+        self.evc_flows_settled(evc_id)
+
+        # both statics down: escape onto THIRD, both statics kept installed
+        self.down_link("s1", "s5")
+        self.wait_evc_active(evc_id)
+        self.wait_evc_paths(evc_id, current=self.THIRD, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {6}, self.DPID_S6: {5}})
+        self.evc_flows_settled(evc_id)
+
+        self.validate_switch_flows(evc_id, self.STATIC_DUAL_ESCAPE_FLOWS)
+        evc = self.get_evc(evc_id)
+        assert self.path_links(evc["primary_path"]) == self.PRIMARY, evc
+        assert self.path_links(evc["backup_path"]) == self.BACKUP, evc
+        self.assert_int_flows_match_expected(evc_id, self.switches)
+        self.assert_int_flow_actions(
+            evc_id,
+            [self.DPID_S1, self.DPID_S6],
+            hop_dpids=[self.DPID_S2, self.DPID_S5],
+        )
+        self.assert_int_consistent(evc_id)
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 170, [self.DPID_S1, self.DPID_S2, self.DPID_S6]
+        )
+        self.assert_int_trace_matches_control(
+            self.DPID_S6, 1, 170, [self.DPID_S6, self.DPID_S2, self.DPID_S1]
+        )
+        on_escape = (
+            self.flow_keys(self.mef_cookie_prefix, evc_id),
+            self.flow_keys(self.int_cookie_prefix, evc_id),
+        )
+
+        # the backup recovering doesn't move traffic off the escape
+        self.up_link("s1", "s5")
+        self.evc_flows_settled(evc_id)
+        self.wait_evc_paths(evc_id, current=self.THIRD, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {6}, self.DPID_S6: {5}})
+        assert (
+            self.flow_keys(self.mef_cookie_prefix, evc_id),
+            self.flow_keys(self.int_cookie_prefix, evc_id),
+        ) == on_escape
+        self.assert_int_consistent(evc_id)
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+
+        # primary recovering reverts to it and frees the escape
+        self.up_link("s1", "s6")
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {7}, self.DPID_S6: {7}})
+        self.evc_flows_settled(evc_id)
+
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        assert self.flow_keys(self.mef_cookie_prefix, evc_id) == mef_before
+        assert self.flow_keys(self.int_cookie_prefix, evc_id) == int_before
+        self.validate_switch_flows(evc_id, self.STATIC_DUAL_FLOWS)
+        self.assert_int_consistent(evc_id)
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 170, [self.DPID_S1, self.DPID_S6]
+        )
+
+    @staticmethod
+    def flow_ports(flow_json):
+        """Return the in_port and output ports of a ``flow_keys`` flow."""
+        flow = json.loads(flow_json)
+        ports = {flow["match"].get("in_port")}
+        for instruction in flow.get("instructions") or []:
+            for action in instruction.get("actions", []):
+                if action.get("action_type") == "output":
+                    ports.add(action.get("port"))
+        for action in flow.get("actions") or []:
+            if action.get("action_type") == "output":
+                ports.add(action.get("port"))
+        ports.discard(None)
+        return ports
+
+    def keys_off(self, keys, ports):
+        """Drop the ``flow_keys`` entries on ``{dpid: {ports}}``, or on every
+        port of a dpid mapped to ``None``."""
+        kept = set()
+        for dpid, flow_json in keys:
+            if dpid in ports and (
+                ports[dpid] is None or self.flow_ports(flow_json) & ports[dpid]
+            ):
+                continue
+            kept.add((dpid, flow_json))
+        return kept
+
+    def wait_no_flows_on_ports(self, cookie_prefix, evc_id, ports, timeout=60):
+        """Wait until no stored flow of an EVC is on ``{dpid: {ports}}``."""
+        deadline = time.time() + timeout
+        while True:
+            keys = self.flow_keys(cookie_prefix, evc_id)
+            left = keys - self.keys_off(keys, ports)
+            if not left:
+                return
+            if time.time() >= deadline:
+                raise AssertionError(
+                    f"EVC {evc_id} still has {cookie_prefix} flows on {ports}: "
+                    f"{sorted(left)}\n{self.dump_evc_state(evc_id)}"
+                )
+            time.sleep(2)
+
+    def test_175_converge_static_dual_standby_link_down(self):
+        """Dual static: the standby's own link going down leaves every flow
+        alone, then primary going down can't swap onto it, so the EVC is
+        deactivated on primary and reactivated there on link up."""
+        evc_id = self.create_static_int_evc(175, self.PRIMARY, self.BACKUP)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.validate_switch_flows(evc_id, self.STATIC_DUAL_FLOWS)
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {7}, self.DPID_S6: {7}})
+        before = (
+            self.flow_keys(self.mef_cookie_prefix, evc_id),
+            self.flow_keys(self.int_cookie_prefix, evc_id),
+        )
+
+        self.down_link("s5", "s6", port1=8, port2=8)
+        self.evc_flows_settled(evc_id)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        assert self.get_evc(evc_id)["active"]
+        assert self.evc_flows_settled(evc_id)[:2] == before
+        self.assert_int_consistent(evc_id)
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 175, [self.DPID_S1, self.DPID_S6]
+        )
+
+        self.down_link("s1", "s6")
+        self.wait_inactive_keeping_path(evc_id)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.assert_int_down_no_path(evc_id, self.STATIC_DUAL_INACTIVE_FLOWS)
+        self.assert_no_int_trace(self.DPID_S1, 1, 175, [self.DPID_S1, self.DPID_S6])
+
+        self.up_link("s1", "s6")
+        self.wait_evc_active(evc_id)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {7}, self.DPID_S6: {7}})
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        assert self.evc_flows_settled(evc_id)[:2] == before
+        self.assert_int_consistent(evc_id)
+
+        # a standby that was never torn down has nothing to reinstall
+        self.up_link("s5", "s6", port1=8, port2=8)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        assert self.evc_flows_settled(evc_id)[:2] == before
+        self.assert_int_consistent(evc_id)
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 175, [self.DPID_S1, self.DPID_S6]
+        )
+
+    def test_180_converge_static_dynamic_failover_link_down(self):
+        """Single static + dynamic: the failover_path's own link going down
+        clears it and its INT flows, without touching the primary's.
+
+        The failover may be re-armed by the consistency routine onto another
+        path, so only that it moved off ``BACKUP`` is asserted, as test_105.
+        """
+        evc_id = self.create_static_evc(180, self.PRIMARY, dynamic=True)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=self.BACKUP)
+        self.evc_flows_settled(evc_id)
+        self.enable_int_and_wait_up(evc_id)
+        self.validate_switch_flows(evc_id, self.STATIC_DYNAMIC_FLOWS)
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {7}, self.DPID_S6: {7}})
+        # what belongs to primary: everything but s5 and the failover NNIs
+        failover_ports = {
+            self.DPID_S1: {5},
+            self.DPID_S5: None,
+            self.DPID_S6: {8},
+        }
+        primary_before = (
+            self.keys_off(
+                self.flow_keys(self.mef_cookie_prefix, evc_id), failover_ports
+            ),
+            self.keys_off(
+                self.flow_keys(self.int_cookie_prefix, evc_id), failover_ports
+            ),
+        )
+
+        self.down_link("s5", "s6", port1=8, port2=8)
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            failover = self.path_links(self.get_evc(evc_id)["failover_path"])
+            if failover != self.BACKUP:
+                break
+            time.sleep(2)
+        else:
+            raise AssertionError(
+                f"failover_path was never cleared off {self.BACKUP}\n"
+                f"{self.dump_evc_state(evc_id)}"
+            )
+
+        down_ports = {self.DPID_S5: {8}, self.DPID_S6: {8}}
+        self.wait_no_flows_on_ports(self.int_cookie_prefix, evc_id, down_ports)
+        self.wait_no_flows_on_ports(self.mef_cookie_prefix, evc_id, down_ports)
+        self.evc_flows_settled(evc_id)
+
+        self.wait_evc_paths(evc_id, current=self.PRIMARY)
+        assert self.get_evc(evc_id)["active"]
+        mef_after = self.flow_keys(self.mef_cookie_prefix, evc_id)
+        int_after = self.flow_keys(self.int_cookie_prefix, evc_id)
+        assert primary_before[0] <= mef_after, sorted(primary_before[0] - mef_after)
+        assert primary_before[1] <= int_after, sorted(primary_before[1] - int_after)
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {7}, self.DPID_S6: {7}})
+        self.assert_int_flows_match_expected(evc_id, self.switches)
+        self.assert_int_flow_actions_on_paths(evc_id)
+        self.assert_int_consistent(evc_id)
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 180, [self.DPID_S1, self.DPID_S6]
+        )
+
+    def test_185_converge_static_dynamic_no_escape_then_reactivates(self):
+        """Single static + dynamic: on the dynamic with primary down, the
+        dynamic failing with s1 isolated leaves no escape, so the EVC is
+        deactivated keeping primary and clearing the dynamic's flows, INT
+        included, then primary's link up reactivates it there.
+
+        s1--s2 goes down first, which affects neither path, so the only links
+        left to s1 are the ones on primary and on the dynamic.
+        """
+        evc_id = self.create_static_evc(185, self.PRIMARY, dynamic=True)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=self.BACKUP)
+        self.evc_flows_settled(evc_id)
+        self.enable_int_and_wait_up(evc_id)
+        self.validate_switch_flows(evc_id, self.STATIC_DYNAMIC_FLOWS)
+        mef_before = self.flow_keys(self.mef_cookie_prefix, evc_id)
+        int_before = self.flow_keys(self.int_cookie_prefix, evc_id)
+
+        self.down_link("s1", "s2")
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=self.BACKUP)
+
+        self.down_link("s1", "s6")
+        self.wait_evc_paths(evc_id, current=self.BACKUP, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {5}, self.DPID_S6: {8}})
+        self.evc_flows_settled(evc_id)
+
+        self.down_link("s1", "s5")
+        evc = self.wait_evc_active(evc_id, active=False)
+        assert evc["enabled"], evc
+        self.wait_no_flows_on_ports(
+            self.int_cookie_prefix, evc_id, {self.DPID_S5: None}
+        )
+        self.evc_flows_settled(evc_id)
+        evc = self.get_evc(evc_id)
+        assert not evc["failover_path"], evc
+        assert self.path_links(evc["primary_path"]) == self.PRIMARY, evc
+        self.assert_int_down_no_path(evc_id, self.STATIC_PRIMARY_INACTIVE_FLOWS)
+        assert self.flow_keys(self.mef_cookie_prefix, evc_id) <= mef_before
+        assert self.flow_keys(self.int_cookie_prefix, evc_id) <= int_before
+
+        # s1--s5 and s1--s2 are still down, so there is no failover to arm
+        self.up_link("s1", "s6")
+        self.wait_evc_active(evc_id)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {7}, self.DPID_S6: {7}})
+        self.evc_flows_settled(evc_id)
+
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        self.validate_switch_flows(evc_id, self.STATIC_PRIMARY_FLOWS)
+        assert self.flow_keys(self.mef_cookie_prefix, evc_id) <= mef_before
+        assert self.flow_keys(self.int_cookie_prefix, evc_id) <= int_before
+        self.assert_int_flows_match_expected(evc_id, self.switches)
+        self.assert_int_flow_actions(evc_id, [self.DPID_S1, self.DPID_S6])
+        self.assert_int_consistent(evc_id)
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 185, [self.DPID_S1, self.DPID_S6]
+        )
+
+    def test_190_converge_static_dual_dynamic_recovers_onto_escape(self):
+        """Dual static + dynamic: both statics down with s1 isolated leaves no
+        escape, so the EVC is deactivated keeping both; a link up that only an
+        escape can use recovers it onto ``THIRD`` with INT, then primary's
+        link up reverts and frees the escape, ending as it started."""
+        evc_id = self.create_static_int_evc(
+            190, self.PRIMARY, self.BACKUP, dynamic=True
+        )
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.validate_switch_flows(evc_id, self.STATIC_DUAL_FLOWS)
+        mef_before = self.flow_keys(self.mef_cookie_prefix, evc_id)
+        int_before = self.flow_keys(self.int_cookie_prefix, evc_id)
+
+        self.down_link("s1", "s2")
+        self.down_link("s1", "s6")
+        self.wait_evc_paths(evc_id, current=self.BACKUP, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {5}, self.DPID_S6: {8}})
+        self.evc_flows_settled(evc_id)
+
+        self.down_link("s1", "s5")
+        evc = self.wait_evc_active(evc_id, active=False)
+        assert evc["enabled"], evc
+        self.evc_flows_settled(evc_id)
+        self.assert_int_down_no_path(evc_id, self.STATIC_DUAL_INACTIVE_FLOWS)
+        self.assert_no_int_trace(
+            self.DPID_S1, 1, 190, [self.DPID_S1, self.DPID_S5, self.DPID_S6]
+        )
+
+        # neither static recovers, but s1--s2 makes an escape reachable
+        self.up_link("s1", "s2")
+        self.wait_evc_active(evc_id)
+        self.wait_evc_paths(evc_id, current=self.THIRD, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {6}, self.DPID_S6: {5}})
+        self.evc_flows_settled(evc_id)
+
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        self.validate_switch_flows(evc_id, self.STATIC_DUAL_ESCAPE_FLOWS)
+        self.assert_int_flows_match_expected(evc_id, self.switches)
+        self.assert_int_flow_actions(
+            evc_id,
+            [self.DPID_S1, self.DPID_S6],
+            hop_dpids=[self.DPID_S2, self.DPID_S5],
+        )
+        self.assert_int_consistent(evc_id)
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 190, [self.DPID_S1, self.DPID_S2, self.DPID_S6]
+        )
+
+        self.up_link("s1", "s6")
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {7}, self.DPID_S6: {7}})
+        self.evc_flows_settled(evc_id)
+
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        assert self.flow_keys(self.mef_cookie_prefix, evc_id) == mef_before
+        assert self.flow_keys(self.int_cookie_prefix, evc_id) == int_before
+        self.validate_switch_flows(evc_id, self.STATIC_DUAL_FLOWS)
+        self.assert_int_consistent(evc_id)
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 190, [self.DPID_S1, self.DPID_S6]
+        )
+
+    def test_195_static_dual_backup_path_updated(self):
+        """Dual static: repointing ``backup_path`` via mef_eline moves the
+        standby's INT sink and hop flows onto the new one, and a swap onto it
+        then carries INT there.
+
+        test_e2e_97::test_140 only repoints a single static primary_path.
+        """
+        evc_id = self.create_static_int_evc(195, self.PRIMARY, self.BACKUP)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.validate_switch_flows(evc_id, self.STATIC_DUAL_FLOWS)
+        prior = self.get_evc_telemetry(evc_id)
+
+        response = self.mef_patch_evc(
+            evc_id, {"backup_path": self.path_payload(self.THIRD)}
+        )
+        assert response.status_code == 200, response.text
+        deadline = time.time() + 60
+        while self.path_links(self.get_evc(evc_id)["backup_path"]) != self.THIRD:
+            assert time.time() < deadline, self.dump_evc_state(evc_id)
+            time.sleep(2)
+        self.wait_evc_active(evc_id)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.assert_telemetry_metadata(
+            evc_id, True, status="UP", status_reason=[], prior=prior
+        )
+
+        # the old standby on s5 is gone, the new one on s2 has INT
+        third_flows = {
+            **self.STATIC_DUAL_FLOWS,
+            "s2": FlowCounts(mef=2, int=4),
+            "s5": FlowCounts(mef=0, int=0),
+        }
+        self.validate_switch_flows(evc_id, third_flows)
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {7}, self.DPID_S6: {7}})
+        self.evc_flows_settled(evc_id)
+        self.assert_int_flows_match_expected(evc_id, self.switches)
+        self.assert_int_flow_actions(
+            evc_id, [self.DPID_S1, self.DPID_S6], hop_dpids=[self.DPID_S2]
+        )
+        self.assert_int_consistent(evc_id)
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 195, [self.DPID_S1, self.DPID_S6]
+        )
+        int_before = self.flow_keys(self.int_cookie_prefix, evc_id)
+
+        self.down_link("s1", "s6")
+        self.wait_evc_paths(evc_id, current=self.THIRD, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {6}, self.DPID_S6: {5}})
+        self.evc_flows_settled(evc_id)
+
+        self.validate_switch_flows(evc_id, third_flows)
+        self.assert_only_uni_ingress_moved(
+            evc_id, int_before, self.flow_keys(self.int_cookie_prefix, evc_id)
+        )
+        self.assert_int_flows_match_expected(evc_id, self.switches)
+        self.assert_int_consistent(evc_id)
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 195, [self.DPID_S1, self.DPID_S2, self.DPID_S6]
+        )
+        self.xfail_lost_writes()
+
+    def test_200_static_dual_loaded_after_controller_restart(self):
+        """Dual static: after a restart keeping the database, both paths and
+        their INT flows come back as they were, and a link down is still an
+        ingress swap onto the reloaded standby.
+
+        As test_e2e_97::test_145, ``del_flows`` empties the switches, so
+        matching flows prove they were reinstalled from stored flows.
+        """
+        evc_id = self.create_static_int_evc(200, self.PRIMARY, self.BACKUP)
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.validate_switch_flows(evc_id, self.STATIC_DUAL_FLOWS)
+        self.assert_int_consistent(evc_id)
+        mef_before = self.flow_keys(self.mef_cookie_prefix, evc_id)
+        int_before = self.flow_keys(self.int_cookie_prefix, evc_id)
+
+        self.net.start_controller(enable_all=True, del_flows=True)
+        self.net.wait_switches_connect()
+        self.wait_nni_links_up(self.net)
+
+        self.wait_evc_paths(evc_id, current=self.PRIMARY, failover=[])
+        self.wait_evc_active(evc_id)
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        assert evc_id in self.int_list_evcs()
+        self.assert_evc_flow_counts(
+            self.switches, evc_id, self.STATIC_DUAL_FLOWS, timeout=120
+        )
+        self.evc_flows_settled(evc_id)
+        # same s_vlans on both paths, so the same flows
+        assert self.flow_keys(self.mef_cookie_prefix, evc_id) == mef_before
+        assert self.flow_keys(self.int_cookie_prefix, evc_id) == int_before
+        self.assert_int_flows_match_expected(evc_id, self.switches)
+        self.assert_int_consistent(evc_id)
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 200, [self.DPID_S1, self.DPID_S6]
+        )
+
+        self.down_link("s1", "s6")
+        self.wait_evc_paths(evc_id, current=self.BACKUP, failover=[])
+        self.wait_int_source_out_ports(evc_id, {self.DPID_S1: {5}, self.DPID_S6: {8}})
+        self.evc_flows_settled(evc_id)
+
+        self.validate_switch_flows(evc_id, self.STATIC_DUAL_FLOWS)
+        self.assert_only_uni_ingress_moved(
+            evc_id, mef_before, self.flow_keys(self.mef_cookie_prefix, evc_id)
+        )
+        self.assert_only_uni_ingress_moved(
+            evc_id, int_before, self.flow_keys(self.int_cookie_prefix, evc_id)
+        )
+        self.assert_int_flows_match_expected(evc_id, self.switches)
+        self.assert_int_consistent(evc_id)
+        self.assert_telemetry_metadata(evc_id, True, status="UP", status_reason=[])
+        self.assert_int_trace_matches_control(
+            self.DPID_S1, 1, 200, [self.DPID_S1, self.DPID_S5, self.DPID_S6]
         )

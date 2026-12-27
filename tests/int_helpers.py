@@ -1324,6 +1324,41 @@ class INTHelper:
                 )
             time.sleep(2)
 
+    def wait_int_enabled_up(self, evc_id, timeout=90, prior=None, recheck=5):
+        """Wait for INT UP with an empty status_reason and its flows installed,
+        then re-check after ``recheck`` seconds to catch a late ofpt_error.
+
+        ``prior`` tolerates kytos-ng/mef_eline#731.
+        """
+        def is_up(telemetry):
+            return (
+                telemetry.get("enabled") is True
+                and telemetry.get("status") == "UP"
+                and telemetry.get("status_reason", []) == []
+            )
+
+        deadline = time.time() + timeout
+        while True:
+            telemetry = self.get_evc_telemetry(evc_id)
+            assert "ofpt_error" not in telemetry.get("status_reason", []), telemetry
+            if is_up(telemetry) and self.int_ready(evc_id):
+                break
+            if time.time() >= deadline:
+                if prior is not None and self.record_lost_write(
+                    evc_id, telemetry, prior
+                ):
+                    return telemetry
+                raise AssertionError(
+                    f"EVC {evc_id} INT not UP: {telemetry}\n"
+                    f"{self.dump_evc_state(evc_id)}"
+                )
+            time.sleep(2)
+
+        time.sleep(recheck)
+        telemetry = self.get_evc_telemetry(evc_id)
+        assert is_up(telemetry), telemetry
+        return telemetry
+
     def wait_evc_active(self, evc_id, active=True, timeout=90, require_flows=None):
         """Wait until an EVC reaches the given ``active`` state.
 
